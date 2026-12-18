@@ -500,10 +500,13 @@ class World:
 
     def path_to_adjacent(self, map_name: str, start: Tuple[int, int], target: Tuple[int, int],
                          *, avoid_warps: bool = True,
-                         allow_distance_2: bool = True) -> Optional[Tuple[List[Tuple[int, int]], str]]:
+                         allow_distance_2: bool = True,
+                         avoid: Optional[Set[Tuple[int, int]]] = None) -> Optional[Tuple[List[Tuple[int, int]], str]]:
         """Path to a reachable tile next to ``target`` plus facing dir.
 
         Distance 2 is the fallback for counter NPCs (nurse, shop clerk).
+        ``avoid`` tiles (visible NPC/object sprites from live RAM) are tried first;
+        if that blocks every approach the search falls back to the static map.
         """
         m = self.maps.get(map_name)
         if m is None:
@@ -517,7 +520,11 @@ class World:
                 ax, ay = target[0] + dx * dist, target[1] + dy * dist
                 if not m.walkable(ax, ay):
                     continue
-                p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps)
+                p = None
+                if avoid:
+                    p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps, avoid=avoid)
+                if p is None:
+                    p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps)
                 if p is None:
                     continue
                 if best is None or (dist, len(p)) < (best[0], best[1]):

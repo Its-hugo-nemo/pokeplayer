@@ -7,7 +7,7 @@ The runner is the only writer and the loop guard bounds every skill.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..contracts import GameStateV2
 from .ledger import ProgressLedger
@@ -59,6 +59,37 @@ class SkillContext:
             }[name]
             self._fsms[name] = cls(self.driver)
         return self._fsms[name]
+
+
+def _visible_object_avoid(state: GameStateV2) -> Set[Tuple[int, int]]:
+    """Tiles occupied by visible NPC/object sprites (live RAM) to keep out of paths.
+
+    Trainers who walk up to battle then stand next to the player on a corridor tile
+    (Mt Moon 1F (15,17)): the static world pack has no object positions, so the
+    navigator walked into the NPC forever ("blocked walking LEFT").
+    """
+    out: Set[Tuple[int, int]] = set()
+    for o in getattr(state, "visible_objects", []) or []:
+        x = getattr(o, "x", None)
+        y = getattr(o, "y", None)
+        if x is None or y is None:
+            continue
+        if (int(x), int(y)) != (state.x, state.y):
+            out.add((int(x), int(y)))
+    return out
+
+
+def _path_avoiding(world: Any, map_name: str, start: Tuple[int, int], goal: Tuple[int, int],
+                   avoid: Set[Tuple[int, int]], *, allow_goal_blocked: bool = False,
+                   avoid_warps: bool = False) -> Optional[List[Tuple[int, int]]]:
+    """find_tile_path preferring paths that avoid visible object tiles, else static."""
+    if avoid:
+        p = world.find_tile_path(map_name, start, goal, allow_goal_blocked=allow_goal_blocked,
+                                 avoid_warps=avoid_warps, avoid=avoid)
+        if p is not None:
+            return p
+    return world.find_tile_path(map_name, start, goal, allow_goal_blocked=allow_goal_blocked,
+                                avoid_warps=avoid_warps)
 
 
 def _dir_between(a: Tuple[int, int], b: Tuple[int, int]) -> str:
@@ -128,12 +159,13 @@ class NavigateSkill:
         cur_map = st.map_name
         if world.map(cur_map) is None:
             return SkillOutcome("failed", f"unknown map {cur_map!r} in static world", "nav:unknown")
+        avoid = _visible_object_avoid(st)
 
         if cur_map == self.target_map:
             if self.target_xy is None or (st.x, st.y) == self.target_xy:
                 return SkillOutcome("done", f"arrived at {cur_map}", "nav:arrived", done=True)
-            path = world.find_tile_path(cur_map, (st.x, st.y), self.target_xy,
-                                        allow_goal_blocked=False, avoid_warps=True)
+            path = _path_avoiding(world, cur_map, (st.x, st.y), self.target_xy, avoid,
+                                  allow_goal_blocked=False, avoid_warps=True)
             if path is not None:
                 return self._walk(ctx, path, f"walking to {self.target_xy}")
             # Target tile is in another region of this map (one-way ledges): fall through
@@ -162,7 +194,7 @@ class NavigateSkill:
             if not exits:
                 return SkillOutcome("failed", f"no passable {edge.direction} border on {cur_map}", "nav:noexit",
                                     reason="no_border_exit", required_state="route")
-            best = self._nearest_exit(world, cur_map, (st.x, st.y), exits)
+            best = self._nearest_exit(world, cur_map, (st.x, st.y), exits, avoid=avoid)
             if best is None:
                 return SkillOutcome("failed", f"no path to {edge.direction} border tile on {cur_map}", "nav:noexitpath",
                                     reason="no_border_path", required_state="route")
@@ -201,11 +233,11 @@ class NavigateSkill:
             warp_walkable = m.walkable(warp_xy[0], warp_xy[1])
             facing: Optional[str] = None
             if warp_walkable:
-                path = world.find_tile_path(cur_map, (st.x, st.y), warp_xy,
-                                            allow_goal_blocked=True, avoid_warps=True)
+                path = _path_avoiding(world, cur_map, (st.x, st.y), warp_xy, avoid,
+                                      allow_goal_blocked=True, avoid_warps=True)
             else:
                 adj = world.path_to_adjacent(cur_map, (st.x, st.y), warp_xy, avoid_warps=True,
-                                             allow_distance_2=False)
+                                             allow_distance_2=False, avoid=avoid)
                 path = adj[0] if adj is not None else None
                 facing = adj[1] if adj is not None else None
             if path is None:
@@ -254,10 +286,11 @@ class NavigateSkill:
         return SkillOutcome("failed", f"unsupported map edge {edge.kind}", "nav:badedge")
 
     def _nearest_exit(self, world: World, map_name: str, start: Tuple[int, int],
-                      exits: List[Tuple[int, int]]) -> Optional[Tuple[List[Tuple[int, int]], Tuple[int, int]]]:
+                      exits: List[Tuple[int, int]],
+                      avoid: Optional[Set[Tuple[int, int]]] = None) -> Optional[Tuple[List[Tuple[int, int]], Tuple[int, int]]]:
         best: Optional[Tuple[int, List[Tuple[int, int]], Tuple[int, int]]] = None
         for ex in exits:
-            p = world.find_tile_path(map_name, start, ex)
+            p = _path_avoiding(world, map_name, start, ex, avoid or set())
             if p is None:
                 continue
             if best is None or len(p) < best[0]:
@@ -550,7 +583,8 @@ class HealSkill:
         target = (int(nurse["x"]), int(nurse["y"]))
         if st.map_name != heal_map:
             return SkillOutcome("running", "navigating", "heal:nav")
-        adj = ctx.world.path_to_adjacent(heal_map, (st.x, st.y), target, avoid_warps=True)
+        adj = ctx.world.path_to_adjacent(heal_map, (st.x, st.y), target, avoid_warps=True,
+                                         avoid=_visible_object_avoid(st))
         if adj is None:
             return SkillOutcome("failed", f"nurse {target} unreachable on {heal_map}", "heal:nopath")
         path, face = adj
@@ -610,7 +644,8 @@ class ShopSkill:
         if not clerks:
             return SkillOutcome("failed", f"no clerk on {self.map_name}", "shop:noclerk")
         clerk = clerks[0]
-        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), (clerk.x, clerk.y), avoid_warps=True)
+        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), (clerk.x, clerk.y), avoid_warps=True,
+                                         avoid=_visible_object_avoid(st))
         if adj is None:
             return SkillOutcome("failed", f"clerk unreachable on {self.map_name}", "shop:nopath")
         path, face = adj
@@ -684,7 +719,8 @@ class ChallengeSkill:
         if not npc:
             return SkillOutcome("failed", f"no NPC coordinates for trainer {self.trainer_id}", "challenge:nonpc")
         target = (int(npc["x"]), int(npc["y"]))
-        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), target, avoid_warps=True)
+        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), target, avoid_warps=True,
+                                         avoid=_visible_object_avoid(st))
         if adj is None:
             return SkillOutcome("failed", f"trainer at {target} unreachable on {self.map_name}", "challenge:nopath")
         path, face = adj
