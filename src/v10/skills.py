@@ -432,26 +432,26 @@ class BattleSkill:
             elif tool == "battle_run":
                 res = bf.execute_run()
             elif tool == "cancel_switch":
-                # B only cancels an OPTIONAL party menu. A forced-switch menu ignores B, so
-                # the predicate must require leaving PARTY_MENU and the forced decision must
-                # come from RAM (battler HP), never from "still on PARTY_MENU".
+                # A forced-switch menu ignores B: decide from RAM (battler HP) BEFORE any
+                # B press. Optional menus cancel with B; the predicate must require leaving
+                # PARTY_MENU (it previously accepted PARTY_MENU itself and returned early).
+                if self._active_fainted(st):
+                    # The fainted active mon has hp 0, so hp>0 already excludes it; do not
+                    # exclude active_own_slots (stale right after the game's faint swap).
+                    cands = [p for p in st.party if p.hp > 0 and not getattr(p, "is_egg", False)]
+                    if cands:
+                        tgt = max(cands, key=lambda p: (p.level, p.hp, -p.slot))
+                        res = bf.execute_switch(tgt.slot, expected_mon=tgt)
+                        ctx.state = res.state
+                        return res.ok, f"forced switch to slot {tgt.slot} ({tgt.species})"
+                    ctx.state = st
+                    return False, "forced switch with no healthy bench mon (battle end)"
                 _, s2 = ctx.driver.tap_button(
                     "B",
                     predicate=lambda s: s.ui_screen != "PARTY_MENU",
                     max_frames=90,
                 )
                 if s2.ui_screen == "PARTY_MENU":
-                    if self._active_fainted(s2):
-                        # The fainted active mon has hp 0, so hp>0 already excludes it;
-                        # do not exclude active_own_slots (stale right after the faint swap).
-                        cands = [p for p in s2.party if p.hp > 0 and not getattr(p, "is_egg", False)]
-                        if cands:
-                            tgt = max(cands, key=lambda p: (p.level, p.hp, -p.slot))
-                            res = bf.execute_switch(tgt.slot, expected_mon=tgt)
-                            ctx.state = res.state
-                            return res.ok, f"forced switch to slot {tgt.slot} ({tgt.species})"
-                        ctx.state = s2
-                        return False, "forced switch with no healthy bench mon"
                     ctx.state = s2
                     return False, "B did not leave PARTY_MENU"
                 ctx.state = s2

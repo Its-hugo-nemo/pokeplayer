@@ -147,6 +147,28 @@ def test_cancel_switch_forced_menu_switches_to_healthy_bench():
     assert ok is True
     assert "forced switch to slot 3 (Wartortle)" in detail
     assert fsm.actions == ["switch:3"]
+    assert driver.taps == [], "forced-switch menu must not be sent a B press"
+
+
+def test_cancel_switch_forced_menu_with_no_healthy_bench_is_terminal_without_b():
+    all_fainted = [
+        make_mon(slot=1, species_id=19, species="Rattata", level=2, hp=0, max_hp=13),
+        make_mon(slot=3, species_id=8, species="Wartortle", level=24, hp=0, max_hp=68),
+    ]
+    st = make_battle_state(ui_screen="PARTY_MENU", party=all_fainted)
+    st.battle.active_own_slots = [1]
+    st.battle.own_battlers = [_battler(hp=0)]
+    driver = ScriptedDriver([st])
+    ctx = SkillContext(driver=driver, world=WORLD)
+    ctx.state = st
+    fsm = _SwitchFSM(driver)
+    ctx._fsms["battle"] = fsm
+
+    ok, detail = BattleSkill()._execute(ctx, st, {"tool": "cancel_switch"})
+    assert ok is False
+    assert "no healthy bench" in detail
+    assert fsm.actions == []
+    assert driver.taps == []
 
 
 def test_cancel_switch_optional_menu_that_ignores_b_does_not_switch_or_latch():
