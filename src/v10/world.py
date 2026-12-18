@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import heapq
 import json
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+if TYPE_CHECKING:
+    from ..semantic_atlas import PathStep
 
 DIRS: Dict[str, Tuple[int, int]] = {
     "UP": (0, -1),
@@ -19,7 +23,23 @@ DIRS: Dict[str, Tuple[int, int]] = {
     "RIGHT": (1, 0),
 }
 OPPOSITE = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
+CHAR_LEDGE_DIR: Dict[str, str] = {"N": "UP", "S": "DOWN", "W": "LEFT", "E": "RIGHT"}
 DEFAULT_WORLD_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "v10_world.json"
+
+
+def _normalize_ledges(ledges: Optional[Sequence[str]], width: int, height: int) -> Optional[List[str]]:
+    """Align ledge rows to ``width`` x ``height``, treating missing entries as '.'."""
+    if ledges is None or width <= 0 or height <= 0:
+        return list(ledges) if ledges is not None else None
+    out: List[str] = []
+    for y in range(height):
+        raw = ledges[y] if y < len(ledges) else ""
+        if len(raw) < width:
+            raw = raw + "." * (width - len(raw))
+        elif len(raw) > width:
+            raw = raw[:width]
+        out.append(raw)
+    return out
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -70,12 +90,28 @@ class WorldMap:
     encounters: List[dict]
     map_type: str = ""
     region: str = ""
+    ledges: Optional[List[str]] = None
+
+    def __post_init__(self) -> None:
+        if self.ledges is not None:
+            self.ledges = _normalize_ledges(self.ledges, self.width, self.height)
 
     def in_bounds(self, x: int, y: int) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height
 
+    def ledge_at(self, x: int, y: int) -> Optional[str]:
+        """Return jump direction ('UP'|'DOWN'|'LEFT'|'RIGHT') if (x, y) is a one-way ledge, else None."""
+        if not self.ledges or not self.in_bounds(x, y):
+            return None
+        return CHAR_LEDGE_DIR.get(self.ledges[y][x])
+
     def walkable(self, x: int, y: int) -> bool:
-        return self.in_bounds(x, y) and self.collision[y][x] == "0"
+        """True iff (x, y) is in bounds, has collision '0', and is not a ledge tile."""
+        if not self.in_bounds(x, y):
+            return False
+        if y >= len(self.collision) or x >= len(self.collision[y]):
+            return False
+        return self.collision[y][x] == "0" and self.ledge_at(x, y) is None
 
     def is_grass(self, x: int, y: int) -> bool:
         return bool(self.tall_grass) and self.in_bounds(x, y) and self.tall_grass[y][x] == "1"
@@ -146,6 +182,7 @@ class World:
                 encounters=list(m.get("encounters", [])),
                 map_type=m.get("map_type", ""),
                 region=m.get("region", ""),
+                ledges=m.get("ledges"),
             )
         self.major_trainers: List[dict] = list(pack.get("major_trainers", []))
         self.trainer_names: Dict[str, str] = dict(pack.get("trainer_names", {}))
@@ -258,31 +295,135 @@ class World:
         return f"#{species_id}"
 
     # ----- tile pathfinding ------------------------------------------------
+    @staticmethod
+    def _neighbors(
+        m: WorldMap,
+        pos: Tuple[int, int],
+        *,
+        avoid: Set[Tuple[int, int]],
+        warp_tiles: Set[Tuple[int, int]],
+        goal: Optional[Tuple[int, int]] = None,
+        goal_ok: bool = False,
+    ) -> Iterable[Tuple[int, int]]:
+        """Yield reachable next tiles from ``pos`` (1-tile walks and 2-tile one-way ledge jumps)."""
+        cx, cy = pos
+        for d, (dx, dy) in DIRS.items():
+            nx, ny = cx + dx, cy + dy
+            if m.in_bounds(nx, ny) and (nx, ny) not in avoid and (nx, ny) not in warp_tiles:
+                if (nx, ny) == goal:
+                    if goal_ok:
+                        yield (nx, ny)
+                elif m.walkable(nx, ny):
+                    yield (nx, ny)
+            # Directed 2-tile ledge jump: (cx+dx, cy+dy) must be a ledge facing d,
+            # and landing tile (cx+2dx, cy+2dy) must be walkable (or allowed goal).
+            if m.ledge_at(nx, ny) == d:
+                tx, ty = cx + 2 * dx, cy + 2 * dy
+                if m.in_bounds(tx, ty) and (tx, ty) not in avoid and (tx, ty) not in warp_tiles:
+                    if (tx, ty) == goal:
+                        if goal_ok:
+                            yield (tx, ty)
+                    elif m.walkable(tx, ty):
+                        yield (tx, ty)
+
+    @staticmethod
+    def step_between(
+        a: Tuple[int, int],
+        b: Tuple[int, int],
+        world_map: Optional[WorldMap] = None,
+    ) -> Tuple[str, bool]:
+        """Return ``(direction, is_ledge)`` for a single tile-path step ``a -> b``."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        for d, (vx, vy) in DIRS.items():
+            if (vx, vy) == (dx, dy):
+                return d, False
+            if (2 * vx, 2 * vy) == (dx, dy):
+                if world_map is not None and world_map.ledge_at(a[0] + vx, a[1] + vy) != d:
+                    raise ValueError(f"2-tile step without matching ledge: {a} -> {b}")
+                return d, True
+        raise ValueError(f"not adjacent or ledge jump: {a} -> {b}")
+
+    def path_steps(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        path: Sequence[Tuple[int, int]],
+    ) -> List["PathStep"]:
+        """Convert a tile path from ``start`` into ``PathStep`` objects with ``is_ledge`` set."""
+        from ..semantic_atlas import PathStep
+        m = self.maps.get(map_name)
+        steps: List[PathStep] = []
+        cur = start
+        for nxt in path:
+            direction, is_ledge = self.step_between(cur, nxt, m)
+            steps.append(PathStep(direction=direction, target_xy=nxt, is_ledge=is_ledge))
+            cur = nxt
+        return steps
+
+    def reachable_tiles_from(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        *,
+        avoid_warps: bool = False,
+        avoid: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Set[Tuple[int, int]]:
+        """BFS of all tiles reachable from ``start`` under walkable + directed ledge rules.
+
+        Postcondition: returned set contains ``start`` (if in bounds) and every tile
+        reachable via 1-tile walks and directed 2-tile ledge jumps.
+        """
+        m = self.maps.get(map_name)
+        if m is None or not m.in_bounds(*start):
+            return set()
+        avoid_set = avoid or set()
+        warp_tiles = {(w.x, w.y) for w in m.warps} if avoid_warps else set()
+        visited: Set[Tuple[int, int]] = {start}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            for nxt in self._neighbors(m, cur, avoid=avoid_set, warp_tiles=warp_tiles):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        return visited
+
     def nearest_reachable_grass(
         self,
         map_name: str,
         start: Tuple[int, int],
-        max_candidates: int = 96,
     ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
-        """Nearest tall-grass tile that has a walkable path from ``start``.
+        """Nearest tall-grass tile reachable from ``start`` via directed BFS.
 
-        One-way ledges make the Manhattan-nearest grass tile unreachable on maps
-        like Route 4 (773 of 956 walkable tiles cannot reach its grass patch).
-        Picking the nearest tile by distance alone returned ``catch:nopath`` for
-        every attempt, which paused the catch task and stalled the runner.
+        Postcondition: returns ``(target_xy, path)`` with minimum step cost
+        (1-tile walks and 2-tile ledge jumps both cost 1), or ``(None, None)``
+        if no grass tile is reachable.  No Manhattan candidate cap is applied.
         """
         m = self.maps.get(map_name)
-        if m is None:
+        if m is None or not m.in_bounds(*start):
             return None, None
-        grass = m.grass_tiles()
-        if not grass:
+        grass_set = set(m.grass_tiles())
+        if not grass_set:
             return None, None
-        sx, sy = start
-        ordered = sorted(grass, key=lambda t: (abs(t[0] - sx) + abs(t[1] - sy), t[1], t[0]))
-        for t in ordered[:max_candidates]:
-            path = self.find_tile_path(map_name, start, t, avoid_warps=True)
-            if path is not None:
-                return t, path
+        warp_tiles = {(w.x, w.y) for w in m.warps}
+        visited: Set[Tuple[int, int]] = {start}
+        parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            if cur in grass_set:
+                path: List[Tuple[int, int]] = []
+                node = cur
+                while node != start:
+                    path.append(node)
+                    node = parent[node]
+                path.reverse()
+                return cur, path
+            for nxt in self._neighbors(m, cur, avoid=set(), warp_tiles=warp_tiles):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    parent[nxt] = cur
+                    q.append(nxt)
         return None, None
 
     def find_tile_path(
@@ -295,7 +436,12 @@ class World:
         avoid_warps: bool = False,
         avoid: Optional[Set[Tuple[int, int]]] = None,
     ) -> Optional[List[Tuple[int, int]]]:
-        """A* over one map's collision grid.  Returns tiles from start+1 .. goal."""
+        """Directed A* over one map's collision + one-way ledge grid.
+
+        Postcondition: returns landing coordinates ``start+1 .. goal`` where
+        2-tile ledge jumps appear as a single step to the landing tile (never
+        standing on a ledge tile), or ``None`` if unreachable.
+        """
         m = self.maps.get(map_name)
         if m is None:
             return None
@@ -303,21 +449,17 @@ class World:
         gx, gy = goal
         if not m.in_bounds(sx, sy) or not m.in_bounds(gx, gy):
             return None
-        if not m.walkable(sx, sy):
-            # Allow starting on a warp/script tile.
-            pass
-        goal_ok = m.walkable(gx, gy) or allow_goal_blocked
+        goal_ok = m.walkable(gx, gy) or (allow_goal_blocked and m.ledge_at(gx, gy) is None)
         if not goal_ok:
             return None
-        avoid = avoid or set()
+        avoid_set = avoid or set()
         warp_tiles = {(w.x, w.y) for w in m.warps} if avoid_warps else set()
         if (gx, gy) in warp_tiles:
             warp_tiles.discard((gx, gy))
         open_heap: List[Tuple[int, int, Tuple[int, int]]] = []
         g_score: Dict[Tuple[int, int], int] = {(sx, sy): 0}
         parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
-        heapq.heappush(open_heap, (abs(gx - sx) + abs(gy - sy), 0, (sx, sy)))
-        counter = 1
+        heapq.heappush(open_heap, ((abs(gx - sx) + abs(gy - sy)) // 2, 0, (sx, sy)))
         while open_heap:
             _, dist, cur = heapq.heappop(open_heap)
             if cur == (gx, gy):
@@ -329,24 +471,15 @@ class World:
                 return path
             if dist != g_score.get(cur):
                 continue
-            cx, cy = cur
-            for d, (dx, dy) in DIRS.items():
-                nx, ny = cx + dx, cy + dy
-                if not m.in_bounds(nx, ny):
-                    continue
-                if (nx, ny) != (gx, gy):
-                    if not m.walkable(nx, ny):
-                        continue
-                elif not goal_ok:
-                    continue
-                if (nx, ny) in avoid or (nx, ny) in warp_tiles:
-                    continue
+            for nxt in self._neighbors(
+                m, cur, avoid=avoid_set, warp_tiles=warp_tiles, goal=(gx, gy), goal_ok=goal_ok
+            ):
                 nd = dist + 1
-                if nd < g_score.get((nx, ny), 10 ** 9):
-                    g_score[(nx, ny)] = nd
-                    parent[(nx, ny)] = cur
-                    counter += 1
-                    heapq.heappush(open_heap, (nd + abs(gx - nx) + abs(gy - ny), nd, (nx, ny)))
+                if nd < g_score.get(nxt, 10 ** 9):
+                    g_score[nxt] = nd
+                    parent[nxt] = cur
+                    h = (abs(gx - nxt[0]) + abs(gy - nxt[1])) // 2
+                    heapq.heappush(open_heap, (nd + h, nd, nxt))
         return None
 
     def path_to_adjacent(self, map_name: str, start: Tuple[int, int], target: Tuple[int, int],

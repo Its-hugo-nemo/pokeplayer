@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added / Fixed (P1e — One-Way Ledges)
+- **One-way ledge extraction & world model (`tools/v10_extract_world.py`, `data/v10_world.json`, `src/v10/world.py`)**:
+  - Extracted per-map `ledges` rows (`'.'`, `'E'`, `'W'`, `'N'`, `'S'`) from metatile behaviors `0x38`–`0x3B` and bumped `data/v10_world.json` to `version: 2`.
+  - Marked ledge tiles non-standable in `WorldMap.walkable`, added directed 2-tile ledge-jump edges in `World.find_tile_path`, added `World.reachable_tiles_from` and `World.path_steps`, and replaced the 96-candidate Manhattan cap in `World.nearest_reachable_grass` with uncapped directed multi-goal BFS.
+- **Navigator & skill ledge jumps (`src/v10/skills.py`)**:
+  - Updated `_walk_tiles` to emit `PathStep(direction, target_xy, is_ledge=True)` for 2-tile ledge jumps.
+  - Updated `NavigateSkill.step` unreachable border/warp/local-path failures to return `required_state="route"`.
+- **Tests & Docs (`tests/test_v10_ledges.py`, `docs/phases/P1e-ledges.md`)**:
+  - Added 6 tests covering synthetic one-way ledges, grid alignment, real `Route4`/`Route3` pack routes, >96 Manhattan grass reachability, planner+catch across a ledge, and `PathStep(is_ledge=True)` emission.
+
 ### Fixed
 - **V10 conservative choice-prompt classifier & unlatched choice stall (`src/v10/runner.py`, `src/v10/skills.py`)**:
   - Replaced `EngineV10._dialogue_is_choice` regex (`\?|yes|no\b`) so a bare `?` in NPC narration no longer triggers the `B`-cancel choice path; requires explicit choice/menu tokens AND either trailing `?` or a menu-pair prompt (keeping `"what will ... do?"` excluded).

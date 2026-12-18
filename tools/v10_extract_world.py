@@ -4,10 +4,11 @@
 Usage: python3 tools/v10_extract_world.py /path/to/pokefirered [out.json]
 
 Extracts only data; no ROM is needed.  Maps carry collision (walkable bit rows),
-connections, warps, objects and signs.  Encounter tables are taken from the
-LeafGreen entries of src/data/wild_encounters.json.  Trainer ids/names and the
-major-trainer roster (gyms, Elite Four, Champions) come from the decomp headers
-and map scripts.
+tall_grass ('0'/'1' rows), ledges ('.'/'E'/'W'/'N'/'S' rows from metatile
+behaviors 0x38-0x3B), connections, warps, objects and signs.  Encounter tables
+are taken from the LeafGreen entries of src/data/wild_encounters.json.  Trainer
+ids/names and the major-trainer roster (gyms, Elite Four, Champions) come from
+the decomp headers and map scripts.
 """
 from __future__ import annotations
 
@@ -264,7 +265,9 @@ def extract(root: Path, out: Path) -> None:
                 "badge_flag": None, "badge": None, "npc": _trainer_npc("PokemonLeague_ChampionsRoom", const),
             })
 
-    # Tall-grass bit rows from metatile attributes (behavior MB_TALL_GRASS = 2).
+    # Tall-grass and one-way ledge rows from metatile attributes
+    # (MB_TALL_GRASS = 2; MB_JUMP_EAST/WEST/NORTH/SOUTH = 0x38..0x3B).
+    ledge_behaviors = {0x38: "E", 0x39: "W", 0x3A: "N", 0x3B: "S"}
     attr_cache: dict[str, bytes] = {}
 
     def _attr_bytes(tileset_const: str, secondary: bool) -> bytes:
@@ -285,14 +288,18 @@ def extract(root: Path, out: Path) -> None:
         w, h = int(lay.get("width", 0) or 0), int(lay.get("height", 0) or 0)
         if not (prim and w and h and blockdata_path and (root / blockdata_path).exists()):
             m["tall_grass"] = None
+            m["ledges"] = None
             continue
         blob = (root / blockdata_path).read_bytes()
         if len(blob) < w * h * 2:
             m["tall_grass"] = None
+            m["ledges"] = None
             continue
         rows = []
+        ledge_rows = []
         for y in range(h):
             row = []
+            lrow = []
             for x in range(w):
                 off = (y * w + x) * 2
                 word = blob[off] | (blob[off + 1] << 8)
@@ -308,8 +315,11 @@ def extract(root: Path, out: Path) -> None:
                     if (idx + 1) * 4 <= attr_bytes_len:
                         behavior = int.from_bytes(attrs[idx * 4: idx * 4 + 4], "little") & 0x1FF
                 row.append("1" if behavior == 2 else "0")
+                lrow.append(ledge_behaviors.get(behavior, "."))
             rows.append("".join(row))
+            ledge_rows.append("".join(lrow))
         m["tall_grass"] = rows
+        m["ledges"] = ledge_rows
 
     # Healing NPC locations (maps with a nurse NPC).
     heal_npcs = {}
@@ -384,7 +394,7 @@ def extract(root: Path, out: Path) -> None:
     )
 
     pack = {
-        "version": 1,
+        "version": 2,
         "source": "pret/pokefirered",
         "maps": maps,
         "trainer_constants": tid_const,
