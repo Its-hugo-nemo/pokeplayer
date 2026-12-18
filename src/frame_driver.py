@@ -35,6 +35,10 @@ class FrameDriver:
         self.decoder = decoder
         self.config = config or V2Config()
         self._overlap_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v2-overlap")
+        # Live runner sets this so headless tick_frames is throttled to the GBA's
+        # 60 fps.  Without it tick_frames(1) runs as fast as the CPU allows
+        # (several hundred fps), which made the streamed game look sped up.
+        self.pace_1x = False
 
     def close(self) -> None:
         self._overlap_pool.shutdown(wait=False)
@@ -44,7 +48,12 @@ class FrameDriver:
         if getattr(self.bus, "external_ticker", False):
             time.sleep(1.0 / max(1, self.config.target_fps))
         else:
+            t0 = time.perf_counter()
             self.bus.tick_frames(1)
+            if getattr(self, "pace_1x", False):
+                rem = (1.0 / max(1, self.config.target_fps)) - (time.perf_counter() - t0)
+                if rem > 0:
+                    time.sleep(rem)
 
     def wait_for_input_drain(self, max_frames: int = 90) -> GameStateV2:
         for _ in range(max_frames):

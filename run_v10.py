@@ -114,6 +114,7 @@ def main() -> int:
     emu = EmbeddedMGBAClient(rom_path=args.rom, autosave_path=autosave)
     decoder = FairPlayRAMDecoder(emu, rom_ref, symbols=sym)
     driver = FrameDriver(emu, decoder, V3Config())
+    driver.pace_1x = True  # live runner: throttle emulator to real GBA 60 fps
     world = World.load(args.world)
     planner = Planner(world)
     memory = ModelMemory.load(args.state_dir)
