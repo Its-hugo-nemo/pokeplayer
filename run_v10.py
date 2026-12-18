@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import deque
@@ -19,6 +20,8 @@ from src.frame_driver import FrameDriver
 from src.ram_decoder import FairPlayRAMDecoder
 from src.rom_ref import RomSpeciesRef
 from src.symbols import SymbolRegistry
+from src.v10.commander import Commander
+from src.v10.memory import ModelMemory
 from src.v10.planner import Planner
 from src.v10.runner import EngineV10
 from src.v10.world import World
@@ -39,6 +42,18 @@ def main() -> int:
                         help="Viewer screenshot path (default <state-dir>/frame.png)")
     parser.add_argument("--no-view", action="store_true",
                         help="Do not write the viewer frame/view json")
+    parser.add_argument("--no-commander", action="store_true",
+                        help="Disable the local-model commander (deterministic chooser; offline/tests only)")
+    parser.add_argument("--commander-model", type=str,
+                        default=os.getenv("V10_COMMANDER_MODEL", "qwen4-35b-a3b"))
+    parser.add_argument("--commander-url", type=str,
+                        default=os.getenv("V10_COMMANDER_URL", "http://127.0.0.1:11436/v1"))
+    parser.add_argument("--commander-timeout", type=int,
+                        default=int(os.getenv("V10_COMMANDER_TIMEOUT_SEC", "90")))
+    parser.add_argument("--commander-wait", type=float,
+                        default=float(os.getenv("V10_COMMANDER_WAIT_SEC", "120")))
+    parser.add_argument("--commander-publish-every", type=int,
+                        default=int(os.getenv("V10_COMMANDER_PUBLISH_EVERY", "10")))
     args = parser.parse_args()
 
     if not args.rom.exists():
@@ -63,12 +78,27 @@ def main() -> int:
     driver = FrameDriver(emu, decoder, V3Config())
     world = World.load(args.world)
     planner = Planner(world)
+    memory = ModelMemory.load(args.state_dir)
+    commander = None
+    if not args.no_commander:
+        commander = Commander(config=V3Config(), model=args.commander_model,
+                              base_url=args.commander_url, timeout_sec=args.commander_timeout)
     engine = EngineV10(
         bus=emu, decoder=decoder, driver=driver, world=world, planner=planner,
         rom_ref=rom_ref, symbols=sym, state_dir=args.state_dir,
         checkpoint_every=args.checkpoint_every,
+        commander=commander, memory=memory,
+        commander_threaded=commander is not None,
+        commander_wait_sec=args.commander_wait,
+        commander_publish_every=args.commander_publish_every,
     )
-    print("[v10] Pokemon LeafGreen deterministic runner | no LLM in hot loop")
+    if commander is not None:
+        engine.start_commander()
+        print(f"[v10] commander: local model {args.commander_model} @ {args.commander_url} "
+              f"decides every order (code = hands only)", flush=True)
+    else:
+        print("[v10] WARNING: commander disabled (--no-commander): deterministic priority chooser")
+    print("[v10] Pokemon LeafGreen AI runner | model decides, code executes")
     print(f"[v10] world maps={len(world.maps)} major_trainers={len(world.major_trainers)} "
           f"obtainable={len(world.obtainable_species)}")
     frame_png = args.frame_png if args.frame_png is not None else (args.state_dir / "frame.png")
@@ -76,6 +106,7 @@ def main() -> int:
     recent = deque(maxlen=28)
     last_view = 0.0
     steps = 0
+    last_cmd_sig = None
     try:
         while True:
             res = engine.tick()
@@ -106,8 +137,21 @@ def main() -> int:
                         "party": [{"species": getattr(p, "species", "?"), "level": int(getattr(p, "level", 0) or 0),
                                    "hp": int(getattr(p, "hp", 0) or 0), "max_hp": int(getattr(p, "max_hp", 0) or 0)}
                                   for p in (getattr(st, "party", []) or [])],
+                        "commander": dict(getattr(engine, "commander_state", {}) or {}),
                         "recent": list(recent),
                     }
+                    cs = view.get("commander") or {}
+                    cmd_sig = (cs.get("step"), cs.get("order"), cs.get("held"), cs.get("error"))
+                    if cs and cmd_sig != last_cmd_sig:
+                        last_cmd_sig = cmd_sig
+                        if cs.get("order"):
+                            detail = ("HELD " if cs.get("held") else "chose ") + str(cs.get("order")) + \
+                                     " | why: " + str(cs.get("why") or cs.get("error") or "")[:190]
+                            if cs.get("team"):
+                                detail += " | team: " + str(cs.get("team"))[:150]
+                        else:
+                            detail = "no decision: " + str(cs.get("error") or "")[:190]
+                        recent.append({"step": res.step, "status": "commander", "task": "", "detail": detail})
                     tmp = view_json.with_suffix(".json.tmp")
                     tmp.write_text(json.dumps(view))
                     tmp.replace(view_json)
@@ -122,6 +166,10 @@ def main() -> int:
         print("[v10] interrupted")
     finally:
         engine.save_persist()
+        try:
+            engine.memory.save(args.state_dir)
+        except Exception:
+            pass
         engine.close()
     return 0
 

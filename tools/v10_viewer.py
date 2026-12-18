@@ -57,6 +57,12 @@ h1{margin:0;font-size:16px;font-weight:600;color:#9fd3ff}
       <div class="k">Last action</div><div class="mono" id="detail">…</div>
       <div class="k">Dialogue</div><div class="mono" id="dlg">…</div></div>
   </div>
+  <div class="card" style="margin-top:12px"><div class="k">Commander &mdash; local model thinking</div>
+    <div class="kvs"><div class="k">Order</div><div class="v mono" id="cmd_order">&hellip;</div>
+      <div class="k">Why</div><div class="mono" id="cmd_why">&hellip;</div>
+      <div class="k">Team</div><div class="mono" id="cmd_team">&hellip;</div>
+      <div class="k">Loss review</div><div class="mono" id="cmd_loss">&hellip;</div>
+      <div class="k">Meta</div><div class="mono" id="cmd_meta">&hellip;</div></div></div>
   <div class="card" style="margin-top:12px"><div class="k">Recent runner log</div><ul id="recent"></ul></div>
 </div></div>
 <script>
@@ -81,6 +87,15 @@ async function poll(){
     set('task', s.task || '—');
     set('detail', s.detail || '');
     set('dlg', s.dialogue || '');
+    const c = s.commander || {};
+    set('cmd_order', c.order ? ((c.held ? 'HOLD ' : '') + c.order) : (c.chosen_label || '-'));
+    set('cmd_why', c.why || '-');
+    set('cmd_team', c.team || '-');
+    set('cmd_loss', c.loss_review || '-');
+    set('cmd_meta', [c.model ? c.model + ' ' + (c.latency_ms || 0) + 'ms' : '', c.step ? 'step ' + c.step : '',
+      c.goal_focus ? 'focus ' + c.goal_focus : '', c.held ? 'HELD' : '', c.error ? 'err: ' + c.error : '',
+      (c.patch_errors && c.patch_errors.length) ? 'patch rejected: ' + c.patch_errors.join('; ') : ''
+    ].filter(Boolean).join(' \u00b7 ') || '-');
     const p = $('party'); p.innerHTML = '';
     for (const m of (s.party || [])) {
       const d = document.createElement('div');

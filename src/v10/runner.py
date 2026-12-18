@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +18,7 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from ..contracts import GameStateV2
 from .ledger import ProgressLedger, V10MemoryReader
 from .loopguard import GuardDecision, LoopGuard, durable_fingerprint
+from .memory import ModelMemory, commander_digest
 from .planner import Planner, Task, party_needs_healing
 from .skills import (
     BattleSkill, ChallengeSkill, HealSkill, NavigateSkill, SkillContext, SkillOutcome,
@@ -78,6 +81,11 @@ class EngineV10:
         checkpoint_every: int = 100,
         max_same_action: int = 2,
         max_no_progress_steps: int = 8,
+        commander: Any = None,
+        memory: Optional[ModelMemory] = None,
+        commander_threaded: bool = False,
+        commander_wait_sec: float = 120.0,
+        commander_publish_every: int = 10,
     ) -> None:
         from ..config import V2Config, V3Config
         from ..frame_driver import FrameDriver
@@ -126,6 +134,28 @@ class EngineV10:
         self._battle_escape_count = 0
         self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
+
+        # Commander: the local model is the ONLY chooser of the next order.
+        # `memory` holds the validated plan layer + code-owned macro tracker; the
+        # commander object (src/v10/commander.py) turns a digest into a Proposal.
+        self.commander = commander
+        self.memory: ModelMemory = memory if memory is not None else ModelMemory.load(self.state_dir)
+        self._commander_threaded = bool(commander_threaded and commander is not None)
+        self._commander_wait_sec = float(commander_wait_sec)
+        self._commander_publish_every = max(1, int(commander_publish_every))
+        self._decision_seq = 0                 # monotonic context version (per committed order)
+        self._last_committed_key = ""
+        self._commander_notes: List[str] = []  # patch errors fed back to the model
+        self.commander_state: Dict[str, Any] = {}
+        self._cmd_lock = threading.Lock()
+        self._cmd_digest: Optional[Dict[str, Any]] = None
+        self._cmd_request_sig: Any = None
+        self._cmd_request_epoch = 0
+        self._cmd_done_sig: Any = None
+        self._cmd_last_published_sig: Any = None
+        self._cmd_proposal: Optional[Dict[str, Any]] = None
+        self._cmd_stop = threading.Event()
+        self._cmd_thread: Optional[threading.Thread] = None
         if self.state_dir:
             lp = self.state_dir / "v10_ledger.json"
             if lp.exists():
@@ -232,6 +262,15 @@ class EngineV10:
             else:
                 self.guard.clear_task_failure(self.active_task.key)
             self.record_outcome({"event": "task_end", "task": self.active_task.label, "reason": reason, "ok": not fail})
+            if self.memory is not None and self.ledger is not None:
+                try:
+                    key = self.active_task.key
+                    outcome = "ok" if not fail else (failure_reason or reason or "failed")[:48]
+                    self.memory.record_attempt(key, self.ledger, self.step_count,
+                                               outcome=outcome, reason=str(reason)[:80])
+                    self.memory.save(self.state_dir)
+                except Exception:
+                    pass
         self.active_task = None
         self.active_skill = None
         self.active_battle = None
@@ -711,6 +750,19 @@ class EngineV10:
             self._prev_in_battle = False
             return TickResult(self.step_count, "blocked", f"not in game ({state.ui_screen})", skill="idle")
 
+        # While a committed order executes, keep publishing fresh digests so the
+        # commander can pre-think the next decision (single background worker,
+        # at most one inference in flight).  Never changes the active order.
+        if (self.commander is not None and self._commander_threaded and self.active_task is not None
+                and self.step_count % self._commander_publish_every == 0):
+            try:
+                _cands, _blocked = self._build_decision_candidates(state, ledger, state_fp)
+                if _cands:
+                    _digest = self._build_commander_digest(state, ledger, _cands, _blocked, int(self._decision_seq))
+                    self._publish_commander_digest(_digest, int(self._decision_seq), _cands)
+            except Exception:
+                pass
+
         # 1. Active battle (forced switch, moves, catch/flee, continue).
         if state.in_battle and state.battle is not None:
             settled, st = self._settle_screen(state)
@@ -742,28 +794,39 @@ class EngineV10:
 
         # 3. Stable overworld: task + skill step, single writer.
         if self.active_task is None or self.active_skill is None:
-            blocked: Set[str] = set()
-            if self._pending_failure and self._pending_failure.get("paused"):
-                paused_key = str(self._pending_failure.get("task") or "")
-                if paused_key:
-                    blocked.add(paused_key)
             chosen: Optional[Task] = None
-            # A typed failure from the previous task: insert its prerequisite
-            # first (heal, restock, train). The failed task itself stays
-            # selectable — retries are bounded by the guard, not banned.
-            prereq = self.planner.prerequisite_task(state, ledger, self._pending_failure)
-            if prereq is not None and self.guard.task_retry_allowed(prereq.key, state_fp):
-                chosen = prereq
-                self._pending_failure = None
-            while chosen is None:
-                cand = self.planner.next_task(state, ledger, blocked_keys=blocked)
-                if cand is None:
-                    break
-                if not self.guard.task_retry_allowed(cand.key, state_fp):
-                    blocked.add(cand.key)
-                    continue
-                chosen = cand
-                self._pending_failure = None
+            if self.commander is not None:
+                # The local model chooses the next order from executable candidates.
+                sel = self._commander_select(state, ledger, state_fp)
+                chosen = sel.get("task")
+                if chosen is None and sel.get("wait"):
+                    return self._tick_tail(
+                        state, "idle",
+                        f"commander waiting: {sel.get('error') or 'no usable decision yet'}",
+                        "commander", action_key="commander:wait", progress=False,
+                        extra_checkpoint=False)
+            else:
+                blocked: Set[str] = set()
+                if self._pending_failure and self._pending_failure.get("paused"):
+                    paused_key = str(self._pending_failure.get("task") or "")
+                    if paused_key:
+                        blocked.add(paused_key)
+                # A typed failure from the previous task: insert its prerequisite
+                # first (heal, restock, train). The failed task itself stays
+                # selectable — retries are bounded by the guard, not banned.
+                prereq = self.planner.prerequisite_task(state, ledger, self._pending_failure)
+                if prereq is not None and self.guard.task_retry_allowed(prereq.key, state_fp):
+                    chosen = prereq
+                    self._pending_failure = None
+                while chosen is None:
+                    cand = self.planner.next_task(state, ledger, blocked_keys=blocked)
+                    if cand is None:
+                        break
+                    if not self.guard.task_retry_allowed(cand.key, state_fp):
+                        blocked.add(cand.key)
+                        continue
+                    chosen = cand
+                    self._pending_failure = None
             if chosen is None:
                 if self._pending_failure and self._pending_failure.get("paused"):
                     pf = self._pending_failure
@@ -786,6 +849,12 @@ class EngineV10:
             self._battle_text_no_change_presses = 0
             self.guard.set_task(chosen.key)
             self.guard.reset_for_new_task()
+            if self.commander is not None:
+                # next decision context gets a fresh monotonic version; proposals
+                # staged while this order runs are for the NEXT choice.
+                self._decision_seq += 1
+                self._last_committed_key = chosen.key
+                self._pending_failure = None
             self.record_outcome({"event": "task_start", "task": chosen.label})
 
         task = self.active_task
@@ -858,7 +927,277 @@ class EngineV10:
             ledger={"goals": {k: v["done"] for k, v in ledger.goals(self.world).items()}},
         )
 
+    # ----- commander: local model is the only chooser of the next order ------
+    def start_commander(self) -> None:
+        """Start the single background inference worker (one propose in flight)."""
+        if self.commander is None or self._cmd_thread is not None:
+            return
+        self._cmd_thread = threading.Thread(target=self._commander_worker, name="v10-commander", daemon=True)
+        self._cmd_thread.start()
+
+    def stop_commander(self) -> None:
+        self._cmd_stop.set()
+
+    @staticmethod
+    def _commander_log(line: str) -> None:
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+
+    def _commander_worker(self) -> None:
+        """One inference at a time; always works on the newest published digest."""
+        while not self._cmd_stop.is_set():
+            with self._cmd_lock:
+                digest = self._cmd_digest
+                sig = self._cmd_request_sig
+                epoch = self._cmd_request_epoch
+                done = self._cmd_done_sig
+            if digest is None or sig is None or sig == done:
+                time.sleep(0.05)
+                continue
+            try:
+                proposal = self.commander.propose(digest, context_version=epoch)
+            except Exception as exc:
+                proposal = None
+                class _Failed:
+                    ok = False
+                    order = ""
+                    why = ""
+                    team = ""
+                    loss_review = ""
+                    memory_patch: Dict[str, Any] = {}
+                    model = ""
+                    latency_ms = 0
+                proposal = _Failed()
+                proposal.error = f"{type(exc).__name__}: {exc}"
+            with self._cmd_lock:
+                self._cmd_proposal = {"epoch": epoch, "sig": sig, "proposal": proposal}
+                self._cmd_done_sig = sig
+            if not bool(getattr(proposal, "ok", False)):
+                # visible retry; never fall back to the deterministic priority list
+                time.sleep(0.5)
+                with self._cmd_lock:
+                    if self._cmd_request_sig == sig and self._cmd_done_sig == sig:
+                        self._cmd_done_sig = None
+
+    def _build_decision_candidates(self, state: GameStateV2, ledger: ProgressLedger,
+                                   state_fp: str) -> Tuple[List[Task], Dict[str, str]]:
+        """Executable task candidates + reasons for anything currently gated.
+
+        The model picks ONE key from this list (schema enum).  Code only filters
+        what is executable right now: guard retry cooldown, macro progress gate,
+        duplicate keys.  A typed-failure prerequisite is offered as a normal
+        candidate — the model decides whether to take it.
+        """
+        blocked: Dict[str, str] = {}
+        seen: Set[str] = set()
+        out: List[Task] = []
+        cands: List[Task] = []
+        if self._pending_failure:
+            try:
+                pre = self.planner.prerequisite_task(state, ledger, self._pending_failure)
+                if pre is not None:
+                    cands.append(pre)
+            except Exception:
+                pass
+        try:
+            cands.extend(self.planner.candidate_tasks(state, ledger))
+        except Exception:
+            pass
+        for t in cands:
+            if t.key in seen:
+                continue
+            if not self.guard.task_retry_allowed(t.key, state_fp):
+                blocked[t.key] = "retry cooldown after failures"
+                continue
+            if self.memory is not None:
+                gate = self.memory.macro_gate(t.key, ledger, self.step_count)
+                if gate:
+                    blocked[t.key] = gate
+                    continue
+            seen.add(t.key)
+            out.append(t)
+        return out, blocked
+
+    def _loss_review_needed(self) -> bool:
+        for row in list(self.recent_outcomes)[-8:]:
+            blob = f"{row.get('detail', '')} {row.get('reason', '')} {row.get('outcome', '')}".lower()
+            if any(k in blob for k in ("whiteout", "blacked out", "lost the battle", "loss")):
+                return True
+        return False
+
+    def _build_commander_digest(self, state: GameStateV2, ledger: ProgressLedger,
+                                candidates: List[Task], blocked: Dict[str, str], epoch: int) -> Dict[str, Any]:
+        cur_order = self.active_task.label if self.active_task is not None else ""
+        order_status = ""
+        if self._pending_failure:
+            order_status = f"last failed: {self._pending_failure.get('reason', '')}"
+        try:
+            age = int(getattr(self.guard, "_task_steps", 0))
+        except Exception:
+            age = 0
+        return commander_digest(
+            state, ledger, self.world, self.memory,
+            context_version=epoch,
+            candidates=candidates,
+            current_order=cur_order,
+            order_status=order_status,
+            order_age_steps=age,
+            recent_outcomes=list(self.recent_outcomes)[-8:],
+            extra={
+                "step": self.step_count,
+                "blocked_reasons": dict(blocked),
+                "loss_review_needed": self._loss_review_needed(),
+                "notes": list(self._commander_notes)[:5],
+            },
+        )
+
+    def _publish_commander_digest(self, digest: Dict[str, Any], epoch: int, candidates: List[Task]) -> None:
+        try:
+            sig: Any = (int(epoch), tuple(sorted(c.key for c in candidates)),
+                        int(self.step_count) // self._commander_publish_every)
+        except Exception:
+            sig = (int(epoch), int(self.step_count))
+        with self._cmd_lock:
+            if sig == self._cmd_last_published_sig:
+                return
+            self._cmd_last_published_sig = sig
+            self._cmd_digest = digest
+            self._cmd_request_sig = sig
+            self._cmd_request_epoch = int(epoch)
+            self._cmd_done_sig = None
+
+    def _wait_commander_proposal(self, epoch: int, valid_keys: Set[str]) -> Any:
+        deadline = time.time() + self._commander_wait_sec
+        last_any: Any = None
+        while time.time() < deadline:
+            with self._cmd_lock:
+                rec = self._cmd_proposal
+            if rec is not None and int(rec.get("epoch", -1)) == int(epoch):
+                prop = rec.get("proposal")
+                last_any = prop
+                order = str(getattr(prop, "order", "") or "")
+                if bool(getattr(prop, "ok", False)) and order in valid_keys:
+                    return prop
+            time.sleep(0.15)
+        with self._cmd_lock:
+            rec = self._cmd_proposal
+        if rec is not None and int(rec.get("epoch", -1)) == int(epoch):
+            return rec.get("proposal")
+        return last_any
+
+    def _commit_commander_decision(self, prop: Any, chosen: Task, *,
+                                   held: bool, error: str,
+                                   state: GameStateV2, ledger: ProgressLedger) -> None:
+        patch_applied: Dict[str, Any] = {}
+        patch_errors: List[str] = []
+        if (not held) and self.memory is not None and isinstance(getattr(prop, "memory_patch", None), dict) and prop.memory_patch:
+            try:
+                patch_applied, patch_errors = self.memory.apply_patch(
+                    prop.memory_patch, state=state, ledger=ledger, world=self.world, step=self.step_count)
+            except Exception as exc:
+                patch_errors = [f"apply_patch error: {type(exc).__name__}: {exc}"]
+            if patch_errors:
+                self._commander_notes = [f"memory_patch rejected: {e}"[:160] for e in patch_errors][:5]
+            else:
+                self._commander_notes = []
+                try:
+                    self.memory.save(self.state_dir)
+                except Exception:
+                    pass
+        self._last_committed_key = chosen.key
+        try:
+            from .commander import decision_line
+            if held:
+                self._commander_log(f"[v10 commander] hold {chosen.key} (err: {str(error)[:120]})")
+            else:
+                self._commander_log(decision_line(prop))
+        except Exception:
+            pass
+        self.commander_state = {
+            "order": chosen.key,
+            "chosen_label": chosen.label,
+            "why": str(getattr(prop, "why", "") or ""),
+            "team": str(getattr(prop, "team", "") or ""),
+            "loss_review": str(getattr(prop, "loss_review", "") or ""),
+            "ok": bool(getattr(prop, "ok", False)) and not held,
+            "held": bool(held),
+            "error": str(error or "")[:200],
+            "model": str(getattr(prop, "model", "") or ""),
+            "latency_ms": int(getattr(prop, "latency_ms", 0) or 0),
+            "context_version": int(self._decision_seq),
+            "step": int(self.step_count),
+            "patch_applied": bool(patch_applied),
+            "patch_errors": list(patch_errors)[:3],
+            "goal_focus": getattr(self.memory, "goal_focus", "") if self.memory is not None else "",
+            "plan_version": int(getattr(self.memory, "plan_version", 0) or 0) if self.memory is not None else 0,
+        }
+        self.record_outcome({"event": "commander_decision", "order": chosen.key,
+                             "why": str(getattr(prop, "why", "") or "")[:100],
+                             "held": bool(held)})
+
+    def _commander_select(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> Dict[str, Any]:
+        """Ask the local model for the next order; commit only a live candidate."""
+        cands, blocked = self._build_decision_candidates(state, ledger, state_fp)
+        if not cands:
+            return {"task": None, "wait": False, "error": ""}
+        by_key = {t.key: t for t in cands}
+        epoch = int(self._decision_seq)
+        digest = self._build_commander_digest(state, ledger, cands, blocked, epoch)
+        if self._commander_threaded:
+            self._publish_commander_digest(digest, epoch, cands)
+            prop = self._wait_commander_proposal(epoch, set(by_key.keys()))
+        else:
+            try:
+                prop = self.commander.propose(digest, context_version=epoch)
+            except Exception as exc:
+                return self._commander_fail(state, ledger, by_key, None,
+                                            f"{type(exc).__name__}: {exc}")
+            if prop is None:
+                return self._commander_fail(state, ledger, by_key, None, "no proposal returned")
+        ok = bool(getattr(prop, "ok", False))
+        order = str(getattr(prop, "order", "") or "")
+        if ok and order in by_key:
+            chosen = by_key[order]
+            self._commit_commander_decision(prop, chosen, held=False, error="",
+                                            state=state, ledger=ledger)
+            return {"task": chosen, "wait": False, "error": ""}
+        err = str(getattr(prop, "error", "") or "") or (
+            f"order {order!r} is not a live candidate" if order else "proposal not usable")
+        return self._commander_fail(state, ledger, by_key, prop, err)
+
+    def _commander_fail(self, state: GameStateV2, ledger: ProgressLedger, by_key: Dict[str, Task],
+                        prop: Any, error: str) -> Dict[str, Any]:
+        """No valid decision: hold the last committed order if still live, else wait."""
+        try:
+            from .commander import decision_line
+            if prop is not None and hasattr(prop, "ok"):
+                self._commander_log(decision_line(prop))
+            self._commander_log(f"[v10 commander] no decision ({str(error)[:160]}); "
+                                f"last order {self._last_committed_key or '-'}")
+        except Exception:
+            pass
+        if self._last_committed_key and self._last_committed_key in by_key:
+            chosen = by_key[self._last_committed_key]
+            self._commit_commander_decision(prop, chosen, held=True, error=error,
+                                            state=state, ledger=ledger)
+            return {"task": chosen, "wait": False, "error": error}
+        self.commander_state = {
+            "order": "", "chosen_label": "", "why": "", "team": "",
+            "loss_review": str(getattr(prop, "loss_review", "") or ""),
+            "ok": False, "held": False, "error": str(error)[:200],
+            "model": str(getattr(prop, "model", "") or ""),
+            "latency_ms": int(getattr(prop, "latency_ms", 0) or 0),
+            "context_version": int(self._decision_seq), "step": int(self.step_count),
+            "patch_applied": False, "patch_errors": [],
+            "goal_focus": getattr(self.memory, "goal_focus", "") if self.memory is not None else "",
+            "plan_version": int(getattr(self.memory, "plan_version", 0) or 0) if self.memory is not None else 0,
+        }
+        return {"task": None, "wait": True, "error": error}
+
     def close(self) -> None:
+        self.stop_commander()
         try:
             self.driver.close()
         except Exception:
