@@ -866,6 +866,13 @@ class EngineV10:
                         if s.ui_screen == "OVERWORLD" and not s.field_locked:
                             break
                 self.ctx.state = s
+                # A runtime-blocked tile may be a stale false positive that split the
+                # region graph (the "no static route" trap).  Recovery is the moment to
+                # forget provisional blocks so the next order can route again.
+                try:
+                    self.world.clear_blocked()
+                except Exception:
+                    pass
                 if self.active_task is not None:
                     self._drop_task(detail, fail=True, failure_reason="watchdog_stuck",
                                     state_fp=self._state_fp(st, self.ledger) if self.ledger else "")
@@ -1022,6 +1029,13 @@ class EngineV10:
                 # forever; bounded by RECOVERY_BUDGET per no-progress window.
                 chosen = self._idle_recovery_candidate(state, ledger, state_fp)
             if chosen is None:
+                # Runtime-blocked tiles can be stale false positives that split the
+                # region graph ("no static route" trap); forget them before idling so
+                # the next plan can route again.
+                try:
+                    self.world.clear_blocked()
+                except Exception:
+                    pass
                 return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates waiting)",
                                        "planner", action_key="idle", progress=True, extra_checkpoint=True)
             self.active_task = chosen

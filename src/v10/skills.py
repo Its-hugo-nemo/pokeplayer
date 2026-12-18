@@ -100,11 +100,40 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
                 continue
             out.add((int(ox), int(oy)))
     if world is not None:
-        dynamic = getattr(world, "blocked_tiles", None) or {}
-        for tile in dynamic.get(map_name, set()) or set():
+        getter = getattr(world, "runtime_blocked_tiles", None)
+        dynamic = getter(map_name) if callable(getter) else (
+            (getattr(world, "blocked_tiles", None) or {}).get(map_name, set()) or set())
+        for tile in dynamic:
             if tile != own:
                 out.add(tile)
     return out
+
+
+def _clear_runtime_blocks(world: Any, map_name: str) -> bool:
+    """Forget provisional runtime-blocked tiles on ``map_name``; True if any cleared.
+
+    A single BLOCKED walk step (dropped input press, NPC that later moves, a taken
+    fossil) records the tile in ``world.blocked_tiles``.  If that tile is a choke
+    point the region graph loses its edges and every route task fails with
+    ``no static route`` forever — a trap only a service restart cleared.  Callers
+    clear once and re-plan before reporting the map unreachable.
+    """
+    clear = getattr(world, "clear_blocked", None)
+    if callable(clear):
+        return bool(clear(map_name))
+    blocks = getattr(world, "blocked_tiles", None) or {}
+    tiles = blocks.pop(str(map_name), None)
+    if tiles:
+        for attr in ("_region_cache",):
+            cache = getattr(world, attr, None)
+            if isinstance(cache, dict):
+                cache.pop(str(map_name), None)
+        world._region_graph_cache = None
+        cache = getattr(world, "_region_route_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        return True
+    return False
 
 
 def _path_avoiding(world: Any, map_name: str, start: Tuple[int, int], goal: Tuple[int, int],
@@ -287,6 +316,10 @@ class NavigateSkill:
                 return SkillOutcome("done", f"arrived at {cur_map}", "nav:arrived", done=True)
             path = _path_avoiding(world, cur_map, (st.x, st.y), self.target_xy, avoid,
                                   allow_goal_blocked=False, avoid_warps=True)
+            if path is None and _clear_runtime_blocks(world, cur_map):
+                avoid = _visible_object_avoid(st, ctx.world)
+                path = _path_avoiding(world, cur_map, (st.x, st.y), self.target_xy, avoid,
+                                      allow_goal_blocked=False, avoid_warps=True)
             if path is not None:
                 return self._walk(ctx, path, f"walking to {self.target_xy}")
             # Target tile is in another region of this map (one-way ledges): fall through
@@ -300,8 +333,12 @@ class NavigateSkill:
             rescue = _take_visible_fossil(ctx, st)
             if rescue is not None:
                 return rescue
-            return SkillOutcome("failed", f"no static route {cur_map} ({st.x},{st.y}) -> {self.target_map}",
-                                "nav:noroute", reason="no_route", required_state="route")
+            if _clear_runtime_blocks(world, cur_map):
+                avoid = _visible_object_avoid(st, ctx.world)
+                route = world.find_region_route(cur_map, (st.x, st.y), self.target_map, self.target_xy)
+            if route is None:
+                return SkillOutcome("failed", f"no static route {cur_map} ({st.x},{st.y}) -> {self.target_map}",
+                                    "nav:noroute", reason="no_route", required_state="route")
         if not route:
             rescue = _take_visible_fossil(ctx, st)
             if rescue is not None:
@@ -322,6 +359,9 @@ class NavigateSkill:
                 return SkillOutcome("failed", f"no passable {edge.direction} border on {cur_map}", "nav:noexit",
                                     reason="no_border_exit", required_state="route")
             best = self._nearest_exit(world, cur_map, (st.x, st.y), exits, avoid=avoid)
+            if best is None and _clear_runtime_blocks(world, cur_map):
+                avoid = _visible_object_avoid(st, ctx.world)
+                best = self._nearest_exit(world, cur_map, (st.x, st.y), exits, avoid=avoid)
             if best is None:
                 rescue = _take_visible_fossil(ctx, st)
                 if rescue is not None:
@@ -362,14 +402,21 @@ class NavigateSkill:
                 return self._trigger_warp(ctx, cur_map, warp_xy)
             warp_walkable = m.walkable(warp_xy[0], warp_xy[1])
             facing: Optional[str] = None
-            if warp_walkable:
-                path = _path_avoiding(world, cur_map, (st.x, st.y), warp_xy, avoid,
-                                      allow_goal_blocked=True, avoid_warps=True)
-            else:
+
+            def _warp_path() -> Optional[List[Tuple[int, int]]]:
+                nonlocal facing
+                if warp_walkable:
+                    return _path_avoiding(world, cur_map, (st.x, st.y), warp_xy, avoid,
+                                          allow_goal_blocked=True, avoid_warps=True)
                 adj = world.path_to_adjacent(cur_map, (st.x, st.y), warp_xy, avoid_warps=True,
                                              allow_distance_2=False, avoid=avoid)
-                path = adj[0] if adj is not None else None
                 facing = adj[1] if adj is not None else None
+                return adj[0] if adj is not None else None
+
+            path = _warp_path()
+            if path is None and _clear_runtime_blocks(world, cur_map):
+                avoid = _visible_object_avoid(st, ctx.world)
+                path = _warp_path()
             if path is None:
                 rescue = _take_visible_fossil(ctx, st)
                 if rescue is not None:

@@ -124,18 +124,6 @@ class FrameDriver:
 
         # Gen 3 walking: strictly run=False, 12 hold + 4 release = 16 frames = exact 1 tile.
         # Ledge jump: SINGLE press of 10 hold + 6 release, then wait for 2-tile landing (~32 frames).
-        if step.is_ledge:
-            self.bus.press_button(step.direction, hold_frames=10, release_frames=6, run=False)
-            max_wait = self.config.ledge_wait_frames
-        else:
-            self.bus.press_button(
-                step.direction,
-                hold_frames=self.config.walk_hold_frames,
-                release_frames=self.config.walk_release_frames,
-                run=False,
-            )
-            max_wait = 24
-
         def _settled(s: GameStateV2) -> bool:
             if s.in_battle:
                 return True
@@ -147,8 +135,30 @@ class FrameDriver:
                 return True
             return False
 
-        self.wait_for_input_drain(max_frames=24)
-        _, after = self.wait_until(_settled, max_frames=max_wait)
+        def _press_and_settle() -> GameStateV2:
+            if step.is_ledge:
+                self.bus.press_button(step.direction, hold_frames=10, release_frames=6, run=False)
+                max_wait = self.config.ledge_wait_frames
+            else:
+                self.bus.press_button(
+                    step.direction,
+                    hold_frames=self.config.walk_hold_frames,
+                    release_frames=self.config.walk_release_frames,
+                    run=False,
+                )
+                max_wait = 24
+            self.wait_for_input_drain(max_frames=24)
+            _, settled = self.wait_until(_settled, max_frames=max_wait)
+            return settled
+
+        after = _press_and_settle()
+        if (not after.in_battle and (after.map_group, after.map_num) == start_map
+                and (after.x, after.y) != step.target_xy and not after.field_locked):
+            # A dropped press or frame hiccup looked exactly like a wall.  Confirm the
+            # block with ONE retry before reporting BLOCKED: callers record a BLOCKED
+            # tile as impassable, and a false one at a choke point used to disconnect
+            # the map's region graph ("no static route ..." until service restart).
+            after = _press_and_settle()
 
         if after.in_battle:
             return WalkResult(False, "BATTLE_STARTED", after)

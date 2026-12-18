@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -195,12 +196,19 @@ class MapEdge:
 class World:
     """Static Kanto data pack + deterministic route planning."""
 
+    # Runtime-blocking tiles are provisional, not permanent walls: a dropped press or
+    # an NPC that later moves must not amputate a map's region graph forever (that
+    # produced the "no static route ... (14,8)" trap only a service restart cleared).
+    BLOCKED_TILE_TTL_SEC = 120.0
+
     def __init__(self, pack: dict) -> None:
         self.pack = pack
         # Tiles that blocked a walk step at runtime: live NPCs / remaining objects
         # that the static pack cannot tell are present (e.g. the surviving Mt Moon
-        # fossil in a 2-tile corridor). Paths avoid them until the run ends.
+        # fossil in a 2-tile corridor). Paths avoid them until they expire.
         self.blocked_tiles: Dict[str, Set[Tuple[int, int]]] = {}
+        self._blocked_at: Dict[str, Dict[Tuple[int, int], float]] = {}
+        self._clock = time.monotonic
         self.maps: Dict[str, WorldMap] = {}
         for name, m in pack.get("maps", {}).items():
             self.maps[name] = WorldMap(
@@ -654,12 +662,67 @@ class World:
 
         Region ids are recomputed with blocked tiles treated as walls, so a
         sealed corridor removes that warp edge from the region graph instead of
-        re-selecting a warp the bot can no longer reach on foot.
+        re-selecting a warp the bot can no longer reach on foot.  Entries expire
+        after ``BLOCKED_TILE_TTL_SEC`` because the obstacle may be transient (a
+        dropped input press, an NPC that moves, a taken fossil).
         """
-        self.blocked_tiles.setdefault(str(map_name), set()).add((int(xy[0]), int(xy[1])))
-        self._region_cache.pop(str(map_name), None)
+        self._prune_blocked()
+        name = str(map_name)
+        tile = (int(xy[0]), int(xy[1]))
+        self.blocked_tiles.setdefault(name, set()).add(tile)
+        self._blocked_at.setdefault(name, {})[tile] = float(self._clock())
+        self._invalidate_region_caches(name)
+
+    def _invalidate_region_caches(self, map_name: Optional[str] = None) -> None:
+        if map_name is None:
+            self._region_cache.clear()
+        else:
+            self._region_cache.pop(str(map_name), None)
         self._region_graph_cache = None
         self._region_route_cache.clear()
+
+    def _prune_blocked(self) -> int:
+        """Drop runtime-blocking tiles older than ``BLOCKED_TILE_TTL_SEC``."""
+        now = float(self._clock())
+        ttl = float(self.BLOCKED_TILE_TTL_SEC)
+        dropped = 0
+        for name in list(self._blocked_at):
+            stamps = self._blocked_at[name]
+            stale = [t for t, ts in stamps.items() if now - ts >= ttl]
+            for t in stale:
+                stamps.pop(t, None)
+                self.blocked_tiles.get(name, set()).discard(t)
+                dropped += 1
+            if not stamps:
+                self._blocked_at.pop(name, None)
+                self.blocked_tiles.pop(name, None)
+        if dropped:
+            self._invalidate_region_caches()
+        return dropped
+
+    def runtime_blocked_tiles(self, map_name: str) -> Set[Tuple[int, int]]:
+        """Current (unexpired) runtime-blocking tiles on ``map_name``."""
+        self._prune_blocked()
+        return set(self.blocked_tiles.get(str(map_name), set()))
+
+    def clear_blocked(self, map_name: Optional[str] = None) -> int:
+        """Forget runtime-blocking tiles (one map, or all maps); true count removed.
+
+        Navigation calls this when a route disappears although the static pack
+        has one: a provisional block must never strand the bot permanently.
+        """
+        if map_name is None:
+            n = sum(len(v) for v in self.blocked_tiles.values())
+            self.blocked_tiles.clear()
+            self._blocked_at.clear()
+            target: Optional[str] = None
+        else:
+            target = str(map_name)
+            n = len(self.blocked_tiles.pop(target, set()))
+            self._blocked_at.pop(target, None)
+        if n:
+            self._invalidate_region_caches(target)
+        return n
 
     def static_object_tiles(self, map_name: str) -> Set[Tuple[int, int]]:
         """Tiles that static map objects seal until an item/event clears them.
@@ -698,11 +761,15 @@ class World:
         """
         cached = self._region_cache.get(map_name)
         if cached is not None:
-            return cached
+            # Runtime blocks may have expired since this map was cached.
+            self._prune_blocked()
+            cached = self._region_cache.get(map_name)
+            if cached is not None:
+                return cached
         m = self.maps.get(map_name)
         if m is None:
             return {"tile_region": {}, "region_tiles": {}}
-        blocked = set(self.blocked_tiles.get(map_name, set())) | self.static_object_tiles(map_name)
+        blocked = self.runtime_blocked_tiles(map_name) | self.static_object_tiles(map_name)
         tile_region: Dict[Tuple[int, int], int] = {}
         region_tiles: Dict[int, List[Tuple[int, int]]] = {}
         rid = 0
@@ -797,6 +864,7 @@ class World:
             return None
         if from_xy is None:
             return None
+        self._prune_blocked()
         key = (from_map, int(from_xy[0]), int(from_xy[1]), to_map,
                (int(to_xy[0]), int(to_xy[1])) if to_xy is not None else None)
         if key in self._region_route_cache:
