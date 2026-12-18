@@ -766,6 +766,12 @@ class EngineV10:
             self.maybe_checkpoint(st)
         return res
 
+    # A genuine multi-page/identical-text dialogue can repeat the same normalized
+    # signature 7+ times (see test_v10_stalls test_overworld_speech_same_text...), so
+    # the watchdog must fire only past that: 12 identical signatures in the 32-tick
+    # window (~a handful of attempts), never at 4.
+    WATCHDOG_MIN_REPEATS = 12
+
     def tick(self) -> TickResult:
         """Public tick: run one engine step under the global stuck watchdog."""
         res = self._tick_once()
@@ -779,7 +785,7 @@ class EngineV10:
             sig = (res.status, norm_key, norm_detail, st.map_name, int(st.x), int(st.y),
                    st.ui_screen, bool(st.field_locked), task_key)
             self._recent_tick_sigs.append(sig)
-            if self.step_count >= self._watchdog_cooldown_until and self._recent_tick_sigs.count(sig) >= 4:
+            if self.step_count >= self._watchdog_cooldown_until and self._recent_tick_sigs.count(sig) >= self.WATCHDOG_MIN_REPEATS:
                 self._watchdog_cooldown_until = self.step_count + 16
                 self._recent_tick_sigs.clear()
                 self._watchdog_events += 1

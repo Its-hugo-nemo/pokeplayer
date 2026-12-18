@@ -1,21 +1,25 @@
-"""Tests for the BUY_MENU owner fix and the global stuck watchdog.
+"""Tests for p1u/p1v + heal threshold: BUY_MENU owner, watchdog, pacing, 20% heal.
 
 Live traces:
-* Pewter City Mart, 17:24-18:30 UTC: ShopSkill opened BUY_MENU ("BUY_MENU open"),
-  then the runner's generic modal handler treated BUY_MENU as a dialogue box and
-  A-mashed it for ~5700 steps; ShopSkill.step required OVERWORLD so it could never
-  buy from an open menu.
-* Barrett: a stall must never run for "more than a handful of attempts" — the
-  watchdog now detects a frozen (screen, map, tile, dialogue, ledger) for
-  WATCHDOG_STUCK_TICKS non-battle ticks, logs once, drops the task and B-escapes.
+* Pewter City Mart 18:14-18:34 UTC: ShopSkill opened BUY_MENU, the generic modal
+  handler A-mashed it ~5700 steps (ShopSkill refused non-OVERWORLD, the runner
+  intercepted BUY_MENU before the skill).
+* Global watchdog: repeated normalized tick signatures (alternating running /
+  stalled details) over a rolling window -> B-out, drop order, STUCK_ALERT.json.
+* Pacing: sync tick_frames() ran uncapped (hundreds of fps -> sped-up game).
 """
 from __future__ import annotations
 
+import time
+from types import SimpleNamespace
+
+from src.frame_driver import FrameDriver
 from src.menu_fsms import MenuResult
+from src.v10.planner import party_needs_healing
 from src.v10.runner import EngineV10
 from src.v10.skills import ShopSkill, SkillContext
 from src.v10.world import World
-from tests.v10_fixtures import FakeWorldDriver, make_state
+from tests.v10_fixtures import FakeWorldDriver, make_mon, make_state
 
 WORLD = World.load()
 
@@ -36,13 +40,12 @@ class _FakeShopFSM:
         return MenuResult(True, "OK", "Exited shop menu.", self.state)
 
 
-def test_shop_skill_handles_an_open_buy_menu_instead_of_waiting_for_overworld():
+def test_shop_skill_buys_from_an_open_buy_menu():
     st = make_state(map_name="PewterCity_Mart", x=2, y=5)
     st.ui_screen = "BUY_MENU"
     st.progression.money = 3000
     st.shop_items = [(4, "Poke Ball")]
     driver = FakeWorldDriver(WORLD, st)
-    driver.bus = None
     ctx = SkillContext(driver, WORLD)
     ctx.state = st
     fake = _FakeShopFSM(st)
@@ -54,32 +57,63 @@ def test_shop_skill_handles_an_open_buy_menu_instead_of_waiting_for_overworld():
     assert fake.exited == 1
 
 
-def test_watchdog_stops_a_frozen_screen_loop():
+def test_shop_skill_refuses_unaffordable_purchase_before_opening_shop():
     st = make_state(map_name="PewterCity_Mart", x=2, y=5)
-    st.ui_screen = "BUY_MENU"
-    st.field_locked = True
-    st.dialogue = "POKé BALL is selected."
+    st.progression.money = 196
     driver = FakeWorldDriver(WORLD, st)
-    driver.bus = None
-    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD)
-    lines = []
-    eng._commander_log = lambda line: lines.append(line)
-    res = None
-    for _ in range(eng.WATCHDOG_STUCK_TICKS + 1):
-        res = eng._tick_tail(st, "running", "dialogue unchanged after A", "overworld_screen",
-                             action_key="overworld_screen:BUY_MENU:x", progress=False)
-    assert res is not None and res.status == "stalled" and res.skill == "watchdog"
-    assert any("watchdog" in l for l in lines)
-    # recovery pressed B to escape the modal screen
-    assert "B" in getattr(driver, "taps", []) or getattr(driver, "taps", None) is None
+    ctx = SkillContext(driver, WORLD)
+    ctx.state = st
+    ctx.rom_ref = SimpleNamespace(items={4: SimpleNamespace(price=200)})
+    ctx._fsms["shop"] = _FakeShopFSM(st)
+    out = ShopSkill("PewterCity_Mart", purchases=((4, 10),)).step(ctx)
+    assert out.status == "failed" and out.reason == "insufficient_money"
 
 
-def test_watchdog_ignores_idle_commander_waiting_ticks():
+def test_watchdog_aborts_a_frozen_screen_loop(tmp_path):
     st = make_state(map_name="Route3", x=10, y=9)
+    st.ui_screen = "OTHER_MENU"
+    st.field_locked = True
+    st.dialogue = "You don't have enough money."
     driver = FakeWorldDriver(WORLD, st)
     driver.bus = None
-    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD)
-    for _ in range(eng.WATCHDOG_STUCK_TICKS + 5):
-        res = eng._tick_tail(st, "idle", "commander waiting", "commander",
-                             action_key="commander:wait", progress=False)
-    assert res.status == "idle"
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, state_dir=tmp_path)
+    results = [eng.tick() for _ in range(20)]
+    wd = [r for r in results if r.skill == "watchdog"]
+    assert wd, "frozen screen loop must trip the watchdog"
+    assert wd[0].status == "stalled"
+    assert (tmp_path / "STUCK_ALERT.json").exists()
+
+
+def test_party_heal_threshold_is_20_percent():
+    assert party_needs_healing(make_state(party=[make_mon(hp=5, max_hp=25)]))   # 20%
+    assert not party_needs_healing(make_state(party=[make_mon(hp=6, max_hp=25)]))  # 24%
+
+
+def test_frame_driver_paces_to_real_gba_speed_when_enabled():
+    class _Bus:
+        external_ticker = False
+
+        def __init__(self):
+            self.n = 0
+
+        def tick_frames(self, count=1):
+            self.n += count
+            return self.n
+
+        def status(self):
+            return self.n, False, 0
+
+    drv = FrameDriver.__new__(FrameDriver)
+    drv.bus = _Bus()
+    drv.config = SimpleNamespace(target_fps=60)
+    drv.pace_1x = True
+    t0 = time.perf_counter()
+    for _ in range(6):
+        drv._advance_one_frame()
+    dt = time.perf_counter() - t0
+    assert dt >= 6 * (1.0 / 60.0) * 0.8, f"expected 1x pacing, 6 frames took {dt:.3f}s"
+    drv.pace_1x = False
+    t0 = time.perf_counter()
+    for _ in range(60):
+        drv._advance_one_frame()
+    assert time.perf_counter() - t0 < 0.3

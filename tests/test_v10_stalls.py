@@ -213,6 +213,7 @@ def test_locked_non_choice_dialogue_permanent_non_advance_stalls_bounded():
     driver = ScriptedDriver([stuck])
     eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
 
+    eng._watchdog_cooldown_until = 10 ** 9  # park global watchdog: this test covers the text-box bound
     results = [eng.tick() for _ in range(15)]
     stalled_ticks = [r for r in results if r.status == "stalled"]
     assert len(stalled_ticks) == 1, f"Expected single stalled tick at bound=8, got {[r.status for r in results]}"
@@ -284,6 +285,7 @@ def test_overworld_speech_same_text_for_7_presses_then_starts_battle():
     driver = _SpeechDriver([speech])
     eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
 
+    eng._watchdog_cooldown_until = 10 ** 9  # park global watchdog: this test covers the text-box bound
     results = [eng.tick() for _ in range(7)]
     assert all(r.status != "stalled" for r in results), f"Must not latch stalled: {[r.status for r in results]}"
     assert driver.taps == ["A"] * 7
@@ -331,6 +333,7 @@ def test_textbox_dry_press_bound_rearms_after_stalled_tick():
     bt_driver = ScriptedDriver([stuck_bt])
     bt_eng = EngineV10(bus=None, decoder=bt_driver.decoder, driver=bt_driver, world=WORLD, max_same_action=2)
 
+    bt_eng._watchdog_cooldown_until = 10 ** 9
     bt_results = [bt_eng.tick() for _ in range(10)]
     assert bt_results[7].status == "stalled" and bt_results[7].stalled is True
     assert bt_results[8].status == "running" and bt_results[8].stalled is False
@@ -342,6 +345,7 @@ def test_textbox_dry_press_bound_rearms_after_stalled_tick():
     ow_driver = ScriptedDriver([stuck_ow])
     ow_eng = EngineV10(bus=None, decoder=ow_driver.decoder, driver=ow_driver, world=WORLD, max_same_action=2)
 
+    ow_eng._watchdog_cooldown_until = 10 ** 9
     ow_results = [ow_eng.tick() for _ in range(10)]
     assert ow_results[7].status == "stalled" and ow_results[7].stalled is True
     assert ow_results[8].status == "running" and ow_results[8].stalled is False
