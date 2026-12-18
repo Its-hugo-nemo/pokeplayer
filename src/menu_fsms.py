@@ -17,28 +17,39 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from .frame_driver import FrameDriver
-from .ram_decoder import GameStateV2, OwnPokemon
+from .ram_decoder import GameStateV2, OwnPokemon, decode_gen3_string
 
-# Exact Gen 3 FRLG Naming Screen Keyboard Grids (8 logical columns x 4 rows)
-# Fixed v1 bug: '.' and ',' are at col 6 ("ABCDEF. ", "GHIJKL, "), space at col 7.
+# Exact Gen 3 FRLG Naming Screen Keyboard (pret/pokefirered src/naming_screen.c).
+# KEYBOARD page ids are 4 rows x 8 columns; cursor column 8 is the button column.
+# NamingScreenData.currentPage uses its own enum: 0=SYMBOLS, 1=UPPER, 2=LOWER,
+# and SELECT cycles UPPER -> LOWER -> SYMBOLS -> UPPER with a page-swap animation.
+NAMING_PAGE_SYMBOLS = 0
+NAMING_PAGE_UPPER = 1
+NAMING_PAGE_LOWER = 2
+NAMING_PAGE_COLS = {NAMING_PAGE_SYMBOLS: 6, NAMING_PAGE_UPPER: 8, NAMING_PAGE_LOWER: 8}
 NAMING_GRID_UPPER = [
-    "ABCDEF. ",
-    "GHIJKL, ",
-    "MNOPQRS ",
-    "TUVWXYZ ",
+    "ABCDEF .",
+    "GHIJKL ,",
+    "MNOPQRS\x00",
+    "TUVWXYZ\x00",
 ]
 NAMING_GRID_LOWER = [
-    "abcdef. ",
-    "ghijkl, ",
-    "mnopqrs ",
-    "tuvwxyz ",
+    "abcdef .",
+    "ghijkl ,",
+    "mnopqrs\x00",
+    "tuvwxyz\x00",
 ]
 NAMING_GRID_OTHERS = [
-    "01234    ",
-    "56789    ",
-    "!?♂♀/-   ",
-    "…\"\"''    ",
+    "01234\x00\x00",
+    "56789\x00\x00",
+    "!?♂♀/-\x00\x00",
+    "…“”‘'\x00\x00\x00",
 ]
+NAMING_GRIDS = {
+    NAMING_PAGE_UPPER: NAMING_GRID_UPPER,
+    NAMING_PAGE_LOWER: NAMING_GRID_LOWER,
+    NAMING_PAGE_SYMBOLS: NAMING_GRID_OTHERS,
+}
 
 
 @dataclass
@@ -1424,44 +1435,198 @@ class BattleInputFSM:
 
 
 class NamingFSM:
-    """Enters any freely LLM-chosen name onto the exact Gen 3 FRLG naming keyboard."""
+    """Verified Gen 3 FRLG naming-screen driver.
+
+    Every press is checked against live NamingScreenData RAM: page id, cursor
+    sprite sX/sY, and decoded textBuffer.  No blind cursor tracking, no fixed
+    sleeps for the fade-in or page-swap animation, and the saved destination
+    string is verified after OK so a wrong name can never be reported as OK.
+    """
 
     def __init__(self, driver: FrameDriver) -> None:
         self.driver = driver
 
     @staticmethod
     def locate_char(ch: str) -> Optional[Tuple[int, int, int]]:
-        """Return (page, row, col) where page 0=UPPER, 1=LOWER, 2=OTHERS."""
-        for page, grid in enumerate((NAMING_GRID_UPPER, NAMING_GRID_LOWER, NAMING_GRID_OTHERS)):
-            for r, line in enumerate(grid):
+        """Return (currentPage, row, col): 1=UPPER, 2=LOWER, 0=SYMBOLS."""
+        for page in (NAMING_PAGE_UPPER, NAMING_PAGE_LOWER, NAMING_PAGE_SYMBOLS):
+            for r, line in enumerate(NAMING_GRIDS[page]):
                 c = line.find(ch)
                 if c != -1:
                     return (page, r, c)
         return None
 
-    def enter_name(self, name: str) -> MenuResult:
-        st = self.driver.decoder.read_state()
-        if st.ui_screen != "NAMING":
-            return MenuResult(False, "FAILED", f"Expected NAMING screen, got {st.ui_screen}.", st)
+    def _read(self) -> GameStateV2:
+        return self.driver.decoder.read_state()
 
-        cur_page, cur_r, cur_c = 0, 0, 0
+    @staticmethod
+    def _fail(msg: str, st: GameStateV2) -> MenuResult:
+        return MenuResult(False, "FAILED", msg, st)
+
+    def _tap_verified(self, key: str, predicate: Callable[[GameStateV2], bool],
+                      max_frames: int = 30, attempts: int = 4) -> Tuple[bool, GameStateV2]:
+        st = self._read()
+        for _ in range(attempts):
+            ok, st = self.driver.tap_button(key, predicate=predicate, max_frames=max_frames)
+            if ok and predicate(st):
+                return True, st
+            st = self._read()
+            if predicate(st):
+                return True, st
+        return False, st
+
+    def enter_name(self, name: str) -> MenuResult:
+        name = "".join(ch for ch in str(name or "") if self.locate_char(ch) is not None)
+        if not name:
+            return self._fail("empty or unsupported name.", self._read())
+        st = self._read()
+        if st.ui_screen != "NAMING":
+            return self._fail(f"Expected NAMING screen, got {st.ui_screen}.", st)
+
+        ok, st = self.driver.wait_until(
+            lambda s: s.ui_screen == "NAMING" and bool(getattr(s, "naming_ready", False)),
+            max_frames=300,
+        )
+        if not ok:
+            return self._fail("naming screen never became input-ready.", st)
+
+        max_chars = int(getattr(st, "naming_max_chars", 10) or 10)
+        name = name[:max_chars]
+        dest_ptr = int(getattr(st, "naming_dest_buffer", 0) or 0)
+
+        # Clear any pre-existing text (B is unconditional DeleteTextCharacter).
+        cleared = not bool(st.naming_text)
+        for _ in range(16):
+            st = self._read()
+            if st.ui_screen != "NAMING":
+                return self._fail("naming screen closed while clearing.", st)
+            if not st.naming_text:
+                cleared = True
+                break
+            n = len(st.naming_text)
+            ok, st = self._tap_verified(
+                "B",
+                lambda s, n=n: s.ui_screen == "NAMING" and len(s.naming_text) < n,
+                max_frames=28, attempts=3,
+            )
+            if not ok:
+                break
+        if not cleared:
+            return self._fail(f"could not clear existing name text '{getattr(st, 'naming_text', '')}'.", st)
+
         for ch in name:
             loc = self.locate_char(ch)
             if loc is None:
-                continue
+                return self._fail(f"char {ch!r} not on keyboard.", st)
             target_page, tr, tc = loc
-            while cur_page != target_page:
-                _, st = self.driver.tap_button("SELECT", max_frames=20)
-                cur_page = (cur_page + 1) % 3
-            while cur_r != tr:
-                _, st = self.driver.tap_button("DOWN" if tr > cur_r else "UP", max_frames=12)
-                cur_r += 1 if tr > cur_r else -1
-            while cur_c != tc:
-                _, st = self.driver.tap_button("RIGHT" if tc > cur_c else "LEFT", max_frames=12)
-                cur_c += 1 if tc > cur_c else -1
-            _, st = self.driver.tap_button("A", max_frames=16)
+            st = self._read()
+            if st.ui_screen != "NAMING":
+                return self._fail("naming screen closed while typing.", st)
 
-        # START jumps directly to OK, then A confirms
-        _, st = self.driver.tap_button("START", max_frames=24)
-        ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=90)
-        return MenuResult(ok, "OK" if ok else "TIMEOUT", f"Entered name '{name}'.", st)
+            page_guard = 0
+            while st.naming_page != target_page:
+                page_guard += 1
+                if page_guard > 4:
+                    return self._fail(f"page selector stuck on {st.naming_page}, wanted {target_page}.", st)
+                old_page = st.naming_page
+                ok, st = self._tap_verified(
+                    "SELECT",
+                    lambda s, old=old_page: (
+                        s.ui_screen == "NAMING" and bool(getattr(s, "naming_ready", False))
+                        and s.naming_page != old
+                    ),
+                    max_frames=180, attempts=2,
+                )
+                if not ok:
+                    return self._fail(f"SELECT did not change page {old_page} -> {target_page}.", st)
+
+            cols = NAMING_PAGE_COLS.get(st.naming_page, 8)
+            if not (0 <= st.naming_cursor_x < cols and 0 <= st.naming_cursor_y < 4):
+                return self._fail(
+                    f"cursor off keyboard at ({st.naming_cursor_x},{st.naming_cursor_y}) page {st.naming_page}.",
+                    st,
+                )
+
+            row_guard = 0
+            while st.naming_cursor_y != tr:
+                row_guard += 1
+                if row_guard > 8:
+                    return self._fail(f"cursor row stuck at {st.naming_cursor_y}, wanted {tr}.", st)
+                y = st.naming_cursor_y
+                key = "DOWN" if tr > y else "UP"
+                ey = (y + 1) % 4 if key == "DOWN" else (y - 1) % 4
+                ok, st = self._tap_verified(
+                    key,
+                    lambda s, ey=ey: (
+                        s.ui_screen == "NAMING" and bool(getattr(s, "naming_ready", False))
+                        and s.naming_cursor_y == ey
+                    ),
+                    max_frames=28, attempts=3,
+                )
+                if not ok:
+                    return self._fail(f"{key} did not move cursor row to {ey}.", st)
+
+            col_guard = 0
+            while st.naming_cursor_x != tc:
+                col_guard += 1
+                if col_guard > 8:
+                    return self._fail(f"cursor col stuck at {st.naming_cursor_x}, wanted {tc}.", st)
+                x = st.naming_cursor_x
+                key = "RIGHT" if tc > x else "LEFT"
+                ex = (x + 1) % cols if key == "RIGHT" else (x - 1) % cols
+                ok, st = self._tap_verified(
+                    key,
+                    lambda s, ex=ex: (
+                        s.ui_screen == "NAMING" and bool(getattr(s, "naming_ready", False))
+                        and s.naming_cursor_x == ex
+                    ),
+                    max_frames=28, attempts=3,
+                )
+                if not ok:
+                    return self._fail(f"{key} did not move cursor col to {ex}.", st)
+
+            expected = st.naming_text + ch
+            ok, st = self._tap_verified(
+                "A",
+                lambda s, exp=expected: s.ui_screen == "NAMING" and s.naming_text == exp,
+                max_frames=32, attempts=3,
+            )
+            if not ok:
+                return self._fail(
+                    f"pressing A on '{ch}' ({tr},{tc}) did not append; text is '{getattr(st, 'naming_text', '')}'.",
+                    st,
+                )
+
+        st = self._read()
+        if st.naming_text != name:
+            return self._fail(f"typed text '{st.naming_text}' != intended '{name}'.", st)
+
+        cols = NAMING_PAGE_COLS.get(st.naming_page, 8)
+        ok, st = self._tap_verified(
+            "START",
+            lambda s, cols=cols: (
+                s.ui_screen == "NAMING" and bool(getattr(s, "naming_ready", False))
+                and s.naming_cursor_x == cols and s.naming_cursor_y == 2
+            ),
+            max_frames=36, attempts=2,
+        )
+        if not ok:
+            return self._fail("START did not move the cursor to OK.", st)
+
+        ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=120)
+        if not ok:
+            # Caught mon with a full party shows the "sent to PC" text box first.
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=240)
+        if not ok:
+            return MenuResult(False, "TIMEOUT", f"name '{name}' typed but naming screen did not close.", st)
+
+        if dest_ptr:
+            try:
+                saved = decode_gen3_string(
+                    self.driver.decoder.bus.read_bytes(dest_ptr, 16)
+                ).strip()
+            except Exception as exc:
+                return self._fail(f"name '{name}' confirmed but dest read failed: {exc}", st)
+            if saved != name:
+                return self._fail(f"naming saved '{saved}' instead of '{name}'.", st)
+        return MenuResult(True, "OK", f"Entered name '{name}'.", st)

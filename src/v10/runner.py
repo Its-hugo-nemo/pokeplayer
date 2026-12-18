@@ -692,6 +692,16 @@ class EngineV10:
             pass
 
     def _step_battle(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
+        if state.ui_screen == "EVOLUTION":
+            # Post-battle evolution screen can appear while the battle flag is
+            # still set; BattleSkill expects BATTLE_MOVE and loops forever.
+            ok, st = self.driver.wait_until(lambda s: s.ui_screen != "EVOLUTION", max_frames=240)
+            for _ in range(8):
+                if ok:
+                    break
+                ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "EVOLUTION", max_frames=45)
+            return self._tick_tail(st, "done" if ok else "running", "evolution", "battle",
+                                   action_key="evolution", progress=ok, extra_checkpoint=False)
         if state.ui_screen == "NAMING":
             # A successful catch opens the nickname keyboard while in_battle stays
             # set: BattleSkill only returned "naming screen (runner handles)" and the

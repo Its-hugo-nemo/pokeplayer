@@ -691,7 +691,7 @@ function renderParty() {
     } else {
       const pct = Math.max(0, Math.min(100, Number(p.hp_pct ?? (p.max_hp ? Math.round(100 * p.hp / p.max_hp) : 0))));
       const nk = String(p.nickname || '').trim();
-      const nm = nk && nk !== p.species && new Set(nk).size > 1 ? `${nk} (${p.species})` : p.species;
+      const nm = nk && nk !== p.species ? `${nk}(${p.species})` : p.species;
       const st = p.status && p.status !== 'OK' ? ` [${p.status}]` : '';
       const img = p.species_id ? `<img src="/sprite/${p.species_id}.png" alt="">` : '';
       const moves = (p.moves || []).filter(x => x && x !== '-').join(' · ');
@@ -1049,10 +1049,9 @@ class ViewerCore:
             pct = int(p.get("hp_pct", 0) or 0) if p.get("hp_pct") is not None else int(100 * hp / mx)
             species = str(p.get("species") or "?")
             nick = str(p.get("nickname") or "").strip()
-            if not nick or nick == species or len(set(nick)) <= 1:
-                nick = species
+            name = f"{nick}({species})" if nick and nick != species else species
             party_out.append({
-                "name": nick,
+                "name": name,
                 "species": species,
                 "species_id": int(p.get("species_id", 0) or 0),
                 "level": int(p.get("level", 1) or 1),

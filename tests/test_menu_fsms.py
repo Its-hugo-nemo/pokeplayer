@@ -224,10 +224,11 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
         self.assertEqual(len(self.emu.pressed_history), 1, "Ledge jump must send exactly ONE directional press!")
 
     def test_battle_input_safari_move_learn_and_naming_grid(self) -> None:
-        # Verify fixed '.' coordinate on NamingFSM grid (col 6, not v1's col 7)
-        self.assertEqual(NamingFSM.locate_char("."), (0, 0, 6))
-        self.assertEqual(NamingFSM.locate_char("a"), (1, 0, 0))
-        self.assertEqual(NamingFSM.locate_char("7"), (2, 1, 2))
+        # NamingScreenData.currentPage: 1=UPPER, 2=LOWER, 0=SYMBOLS (FRLG keyboard)
+        self.assertEqual(NamingFSM.locate_char("."), (1, 0, 6))
+        self.assertEqual(NamingFSM.locate_char("A"), (1, 0, 0))
+        self.assertEqual(NamingFSM.locate_char("a"), (2, 0, 0))
+        self.assertEqual(NamingFSM.locate_char("7"), (0, 1, 2))
 
         # Verify MoveLearnFSM replaces slot 3 cleanly
         self.emu.write_u8(self.sym.addr("gMain") + 0x439, 0x02)

@@ -329,6 +329,17 @@ class GameStateV2:
     party_menu_slot2: int = -1
     shop_items: List[Tuple[int, str]] = field(default_factory=list)
     naming_screen_type: str = "NONE"
+    # Live NamingScreenData fields (pret/pokefirered src/naming_screen.c,
+    # struct NamingScreenData): ready = STATE_HANDLE_INPUT (2); page is the
+    # engine's currentPage (0=SYMBOLS, 1=UPPER, 2=LOWER); cursor is the cursor
+    # sprite's data[0]/data[1] (sX/sY); text is the current textBuffer.
+    naming_ready: bool = False
+    naming_page: int = 1
+    naming_cursor_x: int = 0
+    naming_cursor_y: int = 0
+    naming_text: str = ""
+    naming_max_chars: int = 10
+    naming_dest_buffer: int = 0
     in_party_reorder_view: bool = False
 
     @property

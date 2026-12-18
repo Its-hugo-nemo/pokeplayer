@@ -629,6 +629,13 @@ class FairPlayRAMDecoder:
 
         # Naming screen check
         naming_screen_type = "NONE"
+        naming_ready = False
+        naming_page = 1
+        naming_cursor_x = 0
+        naming_cursor_y = 0
+        naming_text = ""
+        naming_max_chars = 10
+        naming_dest_buffer = 0
         if cb2_ptr == s.addr("CB2_NamingScreen") and self._in_ewram(naming_ptr):
             try:
                 ns_meta = self.bus.read_bytes(naming_ptr + 0x1E2C, 8)
@@ -636,10 +643,22 @@ class FairPlayRAMDecoder:
                 dest_buf = struct.unpack_from("<I", ns_meta, 4)[0]
                 if dest_buf == sb2_ptr + SB2_PLAYER_NAME or tmpl_num == 0:
                     naming_screen_type = "PLAYER"
+                    naming_max_chars = 7
                 elif dest_buf == sb1_ptr + SB1_RIVAL_NAME or tmpl_num == 4:
                     naming_screen_type = "RIVAL"
+                    naming_max_chars = 7
                 else:
                     naming_screen_type = "POKEMON"
+                    naming_max_chars = 10 if tmpl_num in (2, 3) else 8
+                ns_state = self.bus.read_bytes(naming_ptr + 0x1E10, 1)[0]
+                naming_ready = (ns_state == 2)  # STATE_HANDLE_INPUT; inputs live
+                naming_page = self.bus.read_bytes(naming_ptr + 0x1E22, 1)[0]
+                cursor_sprite = self.bus.read_bytes(naming_ptr + 0x1E23, 1)[0]
+                naming_dest_buffer = dest_buf
+                naming_text = decode_gen3_string(self.bus.read_bytes(naming_ptr + 0x1800, 16))
+                if cursor_sprite <= 64:
+                    sp = self.bus.read_bytes(s.addr("gSprites") + cursor_sprite * 0x44 + 0x2E, 4)
+                    naming_cursor_x, naming_cursor_y = struct.unpack("<hh", sp)
             except Exception:
                 naming_screen_type = "PLAYER" if not progression.player_name else "POKEMON"
 
@@ -1057,5 +1076,12 @@ class FairPlayRAMDecoder:
             party_menu_slot2=party_menu_slot2,
             shop_items=shop_items,
             naming_screen_type=naming_screen_type,
+            naming_ready=naming_ready,
+            naming_page=naming_page,
+            naming_cursor_x=naming_cursor_x,
+            naming_cursor_y=naming_cursor_y,
+            naming_text=naming_text,
+            naming_max_chars=naming_max_chars,
+            naming_dest_buffer=naming_dest_buffer,
             in_party_reorder_view=in_party_reorder_view,
         )

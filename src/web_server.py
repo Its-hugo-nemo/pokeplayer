@@ -907,7 +907,7 @@ function renderParty() {
       html += `<div class="pm-card empty">[ empty slot ${i + 1} ]</div>`;
     } else {
       const pct = Math.max(0, Math.min(100, Number(p.hp_pct ?? 0)));
-      const nm = p.nickname && p.nickname !== p.species ? `${p.nickname} (${p.species})` : p.species;
+      const nm = p.nickname && p.nickname !== p.species ? `${p.nickname}(${p.species})` : p.species;
       const st = p.status && p.status !== 'OK' ? ` [${p.status}]` : '';
       const img = p.species_id ? `<img src="/sprite/${p.species_id}.png" alt="">` : '';
       const moves = (p.moves || []).join(' · ');
@@ -1748,8 +1748,10 @@ class WebBridge:
 
         party_out: List[Dict[str, Any]] = []
         for p in live.get("party") or []:
+            _nn = str(p.get("nickname") or "").strip()
+            _sp = p.get("species", "")
             party_out.append({
-                "name": p.get("nickname") or p.get("species"),
+                "name": f"{_nn}({_sp})" if _nn and _nn != _sp else _sp,
                 "species": p.get("species", ""),
                 "species_id": int(p.get("species_id") or 0),
                 "level": int(p.get("level") or 1),
