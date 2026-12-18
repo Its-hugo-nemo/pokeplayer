@@ -124,17 +124,22 @@ class LoopGuard:
 
     # ----- repeated action -------------------------------------------------
     def check_action(self, action_key: str, state_fp: str, task_key: str = "") -> GuardDecision:
-        """Refuse the same action sent more than N times into the same state.
+        """Refuse the same action sent more than N times in a row into the same state.
 
-        This is the only hard stop. It is per-step state-keyed, so it cannot
-        outlive the state it protects.
+        Consecutive only: a state change between repeats (a walk step that moved
+        the player, a battle round) resets the count.  The old cumulative counter
+        killed a legitimate grass patrol the third time it revisited a tile
+        ("repeated action catch:walk:12:57 on unchanged state (x3)") even though
+        every tick walked a tile; the no-progress budget and the typed task
+        failure counter still bound the task overall.
         """
         key = (task_key or self.active_task_key, str(action_key), str(state_fp))
+        if key != getattr(self, "_last_action_key", None):
+            self._action_seen = {key: 1}
+            self._last_action_key = key
+            return GuardDecision(True)
         n = self._action_seen.get(key, 0) + 1
         self._action_seen[key] = n
-        if len(self._action_seen) > 512:
-            # Bound memory: keep only recent half.
-            self._action_seen = dict(list(self._action_seen.items())[-256:])
         if n > self.max_same_action:
             return GuardDecision(False, True, f"repeated action {action_key} on unchanged state (x{n})")
         return GuardDecision(True)

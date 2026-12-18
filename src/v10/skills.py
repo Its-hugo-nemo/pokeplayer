@@ -109,14 +109,15 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
 def _path_avoiding(world: Any, map_name: str, start: Tuple[int, int], goal: Tuple[int, int],
                    avoid: Set[Tuple[int, int]], *, allow_goal_blocked: bool = False,
                    avoid_warps: bool = False) -> Optional[List[Tuple[int, int]]]:
-    """find_tile_path preferring paths that avoid visible object tiles, else static."""
-    if avoid:
-        p = world.find_tile_path(map_name, start, goal, allow_goal_blocked=allow_goal_blocked,
-                                 avoid_warps=avoid_warps, avoid=avoid)
-        if p is not None:
-            return p
+    """find_tile_path restricted to paths that avoid object tiles.
+
+    NO static fallback: when every path crosses an avoided tile the goal is
+    reported unreachable (None) with a typed task failure.  The old fallback
+    walked straight into a known obstacle (Route 2 CutTree (16,62)) and the
+    resulting BLOCKED failure re-planned the identical path forever.
+    """
     return world.find_tile_path(map_name, start, goal, allow_goal_blocked=allow_goal_blocked,
-                                avoid_warps=avoid_warps)
+                                avoid_warps=avoid_warps, avoid=avoid or None)
 
 
 def _dir_between(a: Tuple[int, int], b: Tuple[int, int]) -> str:
@@ -876,6 +877,8 @@ class TrainSkill:
         self._nav: Optional[NavigateSkill] = None
         self._train_map: Optional[str] = None
         self._grass_ticks = 0
+        self._prev_tile: Optional[Tuple[int, int]] = None
+        self._last_dir: Optional[str] = None
 
     def _pick_map(self, ctx: SkillContext) -> Optional[str]:
         st = ctx.state
@@ -939,10 +942,12 @@ class TrainSkill:
                 self._nav = NavigateSkill(tmap, dest)
             return self._nav.step(ctx)
         if not path:
-            path = _adjacent_encounter_step(start, set(enc_tiles), avoid)
+            path, step_dir = _adjacent_encounter_step(
+                start, set(enc_tiles), avoid, prev=self._prev_tile, last_dir=self._last_dir)
             if not path:
                 return SkillOutcome("running", f"training in encounter surface at {start}",
                                     f"train:grass:{start[0]}:{start[1]}", progress=True, state=st)
+            self._prev_tile, self._last_dir = start, step_dir
         self._grass_ticks += 1
         if self._grass_ticks > 400:
             return SkillOutcome("failed", "no training progress", "train:budget")
@@ -955,14 +960,37 @@ def _adjacent_encounter_step(
     start: Tuple[int, int],
     enc_set: Set[Tuple[int, int]],
     avoid: Set[Tuple[int, int]],
-) -> List[Tuple[int, int]]:
-    """Pick a 1-tile step to an adjacent encounter tile, avoiding visible NPCs first."""
+    prev: Optional[Tuple[int, int]] = None,
+    last_dir: Optional[str] = None,
+) -> Tuple[List[Tuple[int, int]], Optional[str]]:
+    """Pick a 1-tile step to an adjacent encounter tile, avoiding visible NPCs first.
+
+    The old fixed DIRS order ping-ponged A->B->A->B on a 2-tile grass patch; the
+    loop guard then killed the catch/train task as "repeated action ... on
+    unchanged state" before an encounter could roll.  Prefer the previous
+    direction (sweep the patch) and never step back onto ``prev`` when another
+    adjacent encounter tile exists.
+    """
+    cands: List[Tuple[str, Tuple[int, int]]] = []
     for skip_avoid in (True, False):
-        for dx, dy in DIRS.values():
+        for d, (dx, dy) in DIRS.items():
             nb = (start[0] + dx, start[1] + dy)
             if nb in enc_set and (not skip_avoid or nb not in avoid):
-                return [nb]
-    return []
+                cands.append((d, nb))
+        if cands:
+            break
+    if not cands:
+        return [], None
+    if prev is not None and len(cands) > 1:
+        fresh = [(d, nb) for d, nb in cands if nb != prev]
+        if fresh:
+            cands = fresh
+    if last_dir is not None:
+        for d, nb in cands:
+            if d == last_dir:
+                return [nb], d
+    d, nb = cands[0]
+    return [nb], d
 
 
 class CatchSkill:
@@ -976,6 +1004,8 @@ class CatchSkill:
         self._nav: Optional[NavigateSkill] = None
         self._baseline_owned: Optional[set[int]] = None
         self._walk_ticks = 0
+        self._prev_tile: Optional[Tuple[int, int]] = None
+        self._last_dir: Optional[str] = None
 
     def _resolve_map(self, ctx: SkillContext) -> Optional[str]:
         if self.map_name:
@@ -1046,11 +1076,13 @@ class CatchSkill:
             return self._nav.step(ctx)
         if not path:
             # Already on an encounter tile (grass or cave floor): step to an adjacent
-            # encounter tile so the encounter roll keeps happening.
-            path = _adjacent_encounter_step(start, set(enc_tiles), avoid)
+            # encounter tile so the encounter roll keeps happening (sweep, no ping-pong).
+            path, step_dir = _adjacent_encounter_step(
+                start, set(enc_tiles), avoid, prev=self._prev_tile, last_dir=self._last_dir)
             if not path:
                 return SkillOutcome("running", f"searching encounter surface at {start}",
                                     f"catch:grass:{start[0]}:{start[1]}", progress=True, state=st)
+            self._prev_tile, self._last_dir = start, step_dir
         status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
         return SkillOutcome("running", f"searching: {detail}", f"catch:walk:{start[0]}:{start[1]}",
                             progress=status in ("ok", "map_changed"), state=ctx.state)

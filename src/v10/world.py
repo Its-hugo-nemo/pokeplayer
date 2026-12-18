@@ -231,6 +231,9 @@ class World:
         self._edge_cache: Dict[str, List[MapEdge]] = {}
         self._route_graph_cache: Dict[str, Tuple[Dict[str, int], Dict[str, Tuple[str, MapEdge]]]] = {}
         self._region_cache: Dict[str, dict] = {}
+        # Static map objects (cut trees, item balls, NPCs from the pack) are solid
+        # tiles even when the collision byte says walkable; regions treat them as walls.
+        self._static_object_cache: Dict[str, Set[Tuple[int, int]]] = {}
         self._region_graph_cache: Optional[Dict[Tuple[str, int], List[RegionEdge]]] = None
         self._region_route_cache: Dict[Tuple[Any, ...], Optional[List[RegionEdge]]] = {}
 
@@ -623,6 +626,32 @@ class World:
         self._region_graph_cache = None
         self._region_route_cache.clear()
 
+    def static_object_tiles(self, map_name: str) -> Set[Tuple[int, int]]:
+        """Tiles that static map objects seal until an item/event clears them.
+
+        Only CutTree objects: the packed map marks their tile walkable, so the
+        region graph used to route through a cuttable tree the game refuses to
+        step onto (Route 2 (16,62)/(15,69) sealed both ways north; the route
+        picked the tree-blocked gatehouse warp forever).  Trainers, NPCs and
+        item balls are NOT permanent walls (defeated trainers are passable;
+        item balls are pickups), so they stay out of the region graph and are
+        handled by ``note_blocked`` once a walk step learns the tile is solid.
+        """
+        cached = self._static_object_cache.get(str(map_name))
+        if cached is not None:
+            return cached
+        m = self.maps.get(str(map_name))
+        tiles: Set[Tuple[int, int]] = set()
+        if m is not None:
+            for o in getattr(m, "objects", []) or []:
+                ox, oy = getattr(o, "x", None), getattr(o, "y", None)
+                if ox is None or oy is None:
+                    continue
+                if "CutTree" in str(getattr(o, "script", "") or ""):
+                    tiles.add((int(ox), int(oy)))
+        self._static_object_cache[str(map_name)] = tiles
+        return tiles
+
     def regions(self, map_name: str) -> dict:
         """Connected tile regions of ``map_name`` under directed moves.
 
@@ -638,7 +667,7 @@ class World:
         m = self.maps.get(map_name)
         if m is None:
             return {"tile_region": {}, "region_tiles": {}}
-        blocked = self.blocked_tiles.get(map_name, set())
+        blocked = set(self.blocked_tiles.get(map_name, set())) | self.static_object_tiles(map_name)
         tile_region: Dict[Tuple[int, int], int] = {}
         region_tiles: Dict[int, List[Tuple[int, int]]] = {}
         rid = 0

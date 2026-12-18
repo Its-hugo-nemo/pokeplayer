@@ -439,14 +439,8 @@ class BagMenuFSM:
         if st.ui_screen == "BAG_MENU":
             return MenuResult(True, "OK", "Bag already open.", st)
 
-        if st.in_battle and st.ui_screen == "BATTLE_ACTION":
-            # BAG is top-right (action_cursor == 1)
-            if st.battle and st.battle.action_cursor in (0, 2):
-                _, st = self.driver.tap_button("RIGHT", max_frames=20)
-            if st.battle and st.battle.action_cursor in (2, 3):
-                _, st = self.driver.tap_button("UP", max_frames=20)
-            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=90)
-            return MenuResult(ok, "OK" if ok else "FAILED", "Opened battle BAG_MENU." if ok else "Failed to open battle bag.", st)
+        if st.in_battle:
+            return self._open_battle_bag(st)
 
         if st.ui_screen != "OVERWORLD" or st.field_locked:
             return MenuResult(False, "FAILED", f"Cannot open Bag from {st.ui_screen}.", st)
@@ -463,6 +457,85 @@ class BagMenuFSM:
             _, st = self.driver.tap_button(btn, predicate=lambda s, p=prev_c: s.start_menu_cursor != p, max_frames=24)
         ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=90)
         return MenuResult(ok, "OK" if ok else "FAILED", "Opened overworld BAG_MENU." if ok else "Failed to open bag.", st)
+
+    @staticmethod
+    def _battle_dpad_to(cur: int, target: int) -> str:
+        """Direction for the FRLG 2x2 battle action menu (0 FIGHT, 1 BAG, 2 POKEMON, 3 RUN)."""
+        if cur // 2 == target // 2:
+            return "RIGHT" if target % 2 > cur % 2 else "LEFT"
+        return "DOWN" if target // 2 > cur // 2 else "UP"
+
+    def _open_battle_bag(self, st: GameStateV2) -> MenuResult:
+        """Open the battle Bag with closed-loop, verified presses (no blind RIGHT+A).
+
+        The action menu reads BATTLE_ACTION on its first hardware frame
+        (HandleChooseActionAfterDma3) and drops the first D-pad tap; the old blind
+        RIGHT+A then selected FIGHT (BATTLE_MOVE) and returned "Failed to open
+        battle bag", leaving the cursor wherever it landed.  Every tap here must
+        move gActionSelectionCursor before it counts; a dropped tap re-settles and
+        retries, and a stray FIGHT/MOVE screen is backed out with B.
+        """
+        for _attempt in range(5):
+            if st.ui_screen == "BAG_MENU":
+                return MenuResult(True, "OK", "Opened battle BAG_MENU." if _attempt else "Bag already open.", st)
+            if st.ui_screen == "BATTLE_TEXT":
+                # battle menus open/close with a slide that decodes BATTLE_TEXT
+                st = settle_screen(self.driver, ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "BAG_MENU", "PARTY_MENU"), max_frames=90)
+            if st.ui_screen == "BAG_MENU":
+                return MenuResult(True, "OK", "Opened battle BAG_MENU.", st)
+            if st.ui_screen in ("BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU"):
+                st = unwind_to_battle_action(self.driver)
+                st = self.driver.decoder.read_state()
+            if st.ui_screen != "BATTLE_ACTION":
+                return MenuResult(False, "FAILED", f"Cannot open battle bag from {st.ui_screen}.", st)
+            for _ in range(10):
+                cur = int(st.battle.action_cursor) if st.battle is not None else None
+                if cur == 1 or cur is None:
+                    break
+                key = self._battle_dpad_to(cur, 1)
+                _, st = self.driver.tap_button(
+                    key,
+                    predicate=lambda s, p=cur: s.ui_screen != "BATTLE_ACTION" or s.battle is None
+                        or int(s.battle.action_cursor) != p,
+                    max_frames=30,
+                )
+                if st.ui_screen != "BATTLE_ACTION":
+                    break
+            if st.ui_screen != "BATTLE_ACTION":
+                continue
+            if st.battle is None or int(st.battle.action_cursor) != 1:
+                continue  # cursor never reached BAG: never press A blind
+            _, st = self.driver.tap_button(
+                "A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=120)
+            if st.ui_screen == "BAG_MENU":
+                return MenuResult(True, "OK", "Opened battle BAG_MENU.", st)
+            # A was dropped (still BATTLE_ACTION), selected FIGHT (BATTLE_MOVE) or the
+            # menu is sliding: the next loop settles/backs out and retries.
+        return MenuResult(False, "FAILED", "Failed to open battle bag.", st)
+
+    @staticmethod
+    def _bag_sig(st: GameStateV2) -> Tuple[Any, ...]:
+        """Observable bag state: screen, dialogue, pocket, cursors and ball count."""
+        return (st.ui_screen, st.dialogue or "", int(st.bag.active_pocket),
+                tuple(int(c) for c in st.bag.cursor_pos), tuple(int(c) for c in st.bag.scroll_pos),
+                sum(int(b.qty) for b in st.bag.poke_balls))
+
+    def _tap_until_changed(self, key: str, max_taps: int = 8, max_frames: int = 36) -> GameStateV2:
+        """Tap ``key`` until an observable bag state change lands.
+
+        The bag slide-in and its selection message drop early taps, so a
+        single blind tap either does nothing or fires later in the wrong
+        window.  Each tap is verified against ``_bag_sig``; a dropped tap is
+        simply retried.
+        """
+        st = self.driver.decoder.read_state()
+        for _ in range(max_taps):
+            before = self._bag_sig(st)
+            _, st = self.driver.tap_button(
+                key, predicate=lambda s, b=before: self._bag_sig(s) != b, max_frames=max_frames)
+            if self._bag_sig(st) != before:
+                break
+        return st
 
     def _select_main_pocket(self, target_pocket: int) -> MenuResult:
         """Steer FRLG's 3 main Bag pockets (0=Items, 1=Key Items, 2=Poke Balls) via live gBagPositionStruct."""
@@ -504,6 +577,7 @@ class BagMenuFSM:
         move_slot: Optional[int] = None,
     ) -> MenuResult:
         """Use item from items/key_items/poke_balls/tm_case/berry_pouch with Evolution Stone safety."""
+        ball_qty_before = sum(int(b.qty) for b in self.driver.decoder.read_state().bag.poke_balls)
         opened = self.open_bag()
         if not opened.ok:
             return opened
@@ -530,17 +604,20 @@ class BagMenuFSM:
             sel_c = self._select_item_in_pocket(1, container.item_id)
             if not sel_c.ok:
                 return sel_c
-            # Open TM Case / Berry Pouch (A -> USE -> A)
-            _, st = self.driver.tap_button("A", max_frames=30)
-            _, st = self.driver.tap_button("A", max_frames=45)
+            # Open TM Case / Berry Pouch: verified A presses (the bag drops early taps)
+            st = self._tap_until_changed("A", max_taps=8, max_frames=36)
+            if st.bag.active_pocket != (3 if pocket == "tm_case" else 4):
+                st = self._tap_until_changed("A", max_taps=8, max_frames=36)
             p_idx = 3 if pocket == "tm_case" else 4
             sel_i = self._select_item_in_pocket(p_idx, item_id)
             if not sel_i.ok:
                 return sel_i
 
-        # Select item -> USE
-        _, st = self.driver.tap_button("A", max_frames=24)
-        _, st = self.driver.tap_button("A", max_frames=60)
+        # Select item -> USE.  The bag slide-in / selected message drops early A
+        # taps; press until an observable change lands, then confirm the same way.
+        st = self._tap_until_changed("A", max_taps=8, max_frames=36)
+        if st.ui_screen == "BAG_MENU":
+            st = self._tap_until_changed("A", max_taps=8, max_frames=36)
 
         # If target party slot needed (Potions, Revives, Status heals, Ethers, Evolution Stones, TMs/HMs)
         if st.ui_screen == "PARTY_MENU" and target_slot is not None:
@@ -562,6 +639,13 @@ class BagMenuFSM:
             st = _unwind_to_overworld(self.driver)
             if st.ui_screen == "EVOLUTION":
                 return MenuResult(True, "EVOLUTION_STARTED", "Evolution scene started after item use.", st)
+        if pocket == "poke_balls" and st.in_battle:
+            # Postcondition: a thrown ball leaves the bag.  The old code returned OK
+            # after blind A presses while no ball was ever thrown (qty stayed 5 across
+            # every "Used item_id 4 from poke_balls." line).
+            if sum(int(b.qty) for b in st.bag.poke_balls) >= ball_qty_before:
+                return MenuResult(False, "FAILED",
+                                  f"Poke Ball not consumed (qty {ball_qty_before}) at {st.ui_screen}; throw did not happen.", st)
         return MenuResult(True, "OK", f"Used item_id {item_id} from {pocket}.", st)
 
 

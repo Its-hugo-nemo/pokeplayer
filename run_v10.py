@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -25,6 +26,43 @@ from src.v10.memory import ModelMemory
 from src.v10.planner import Planner
 from src.v10.runner import EngineV10
 from src.v10.world import World
+
+
+FRAME_FPS = float(os.getenv("V10_FRAME_FPS", "15"))
+
+
+def _start_frame_writer(emu, frame_png: Path, stop: threading.Event) -> threading.Thread:
+    """Write frame.png at FRAME_FPS so the viewer shows live motion.
+
+    The old loop called emu.screenshot() synchronously only inside the 0.5 s
+    view block: the display refreshed twice a second and every encode paused
+    the runner.  This thread copies the emulator's video buffer and replaces
+    frame.png atomically 15 times a second; the runner never waits on PNG
+    encoding.
+    """
+    import PIL.Image as _Image  # local import: only the viewer path needs PIL
+
+    interval = 1.0 / max(1.0, FRAME_FPS)
+
+    def _run() -> None:
+        tmp = frame_png.with_name(frame_png.name + ".tmp")
+        while not stop.is_set():
+            t0 = time.time()
+            try:
+                from src.emulator import GBA_H, GBA_W
+                raw = emu.copy_frame_bytes()
+                img = _Image.frombytes("RGBA", (GBA_W, GBA_H), raw).convert("RGB")
+                img.save(tmp, format="PNG")
+                os.replace(tmp, frame_png)
+            except Exception:
+                pass
+            dt = interval - (time.time() - t0)
+            if dt > 0:
+                stop.wait(dt)
+
+    th = threading.Thread(target=_run, name="v10-frame-writer", daemon=True)
+    th.start()
+    return th
 
 
 def main() -> int:
@@ -103,6 +141,9 @@ def main() -> int:
           f"obtainable={len(world.obtainable_species)}")
     frame_png = args.frame_png if args.frame_png is not None else (args.state_dir / "frame.png")
     view_json = args.state_dir / "view.json"
+    frame_stop = threading.Event()
+    if frame_png and not args.no_view:
+        _start_frame_writer(emu, frame_png, frame_stop)
     recent = deque(maxlen=28)
     last_view = 0.0
     steps = 0
@@ -120,8 +161,6 @@ def main() -> int:
                 last_view = now
                 try:
                     st = engine.decoder.read_state()
-                    if frame_png:
-                        emu.screenshot(str(frame_png))
                     prog = getattr(st, "progression", None)
                     party_detail = []
                     for p in (getattr(st, "party", []) or []):
@@ -251,6 +290,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("[v10] interrupted")
     finally:
+        frame_stop.set()
         engine.save_persist()
         try:
             engine.memory.save(args.state_dir)
