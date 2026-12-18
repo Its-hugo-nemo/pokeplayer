@@ -1,4 +1,4 @@
-"""Shared fixtures for v9 tests (synthetic states, fake driver)."""
+"""Shared fixtures for v10 tests (synthetic states, fake driver)."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -8,7 +8,7 @@ from src.contracts import (
     ProgressionState, VisibleEnemyBattler, VisibleEnemyTeamHUD, ViewportTile,
 )
 from src.semantic_atlas import PathStep
-from src.v9.world import DIRS, World
+from src.v10.world import DIRS, World
 
 
 def make_mon(slot: int = 1, species_id: int = 8, species: str = "Wartortle", level: int = 24,

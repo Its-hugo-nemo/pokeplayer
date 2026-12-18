@@ -1,6 +1,6 @@
-"""V9 replay harness and battle-fork benchmark (Phase 0 foundation).
+"""V10 replay harness and battle-fork benchmark (Phase 0 foundation).
 
-* ReplayHarness drives an EngineV9 over a supplied driver/state for N ticks and
+* ReplayHarness drives an EngineV10 over a supplied driver/state for N ticks and
   records the trace, so stuck states can be replayed with the LLM stubbed out.
 * BattleForkBenchmark compares the deterministic battle policy with recorded
   tactician decisions on saved battle states and aggregates outcome metrics
@@ -35,7 +35,7 @@ class ReplayResult:
 
 
 class ReplayHarness:
-    """Runs an EngineV9 over any driver exposing ``decoder.read_state``."""
+    """Runs an EngineV10 over any driver exposing ``decoder.read_state``."""
 
     def __init__(self, world: Any = None) -> None:
         self.world = world
@@ -43,11 +43,11 @@ class ReplayHarness:
     def run(self, name: str, driver: Any, *, max_ticks: int = 200,
             engine_kwargs: Optional[Dict[str, Any]] = None,
             stop_when: Optional[Callable[[Any], bool]] = None) -> ReplayResult:
-        from .runner import EngineV9
+        from .runner import EngineV10
         from .world import World
         kwargs = dict(engine_kwargs or {})
         world = self.world or kwargs.pop("world", None) or World.load()
-        engine = EngineV9(bus=getattr(driver, "bus", None), decoder=driver.decoder,
+        engine = EngineV10(bus=getattr(driver, "bus", None), decoder=driver.decoder,
                           driver=driver, world=world, **kwargs)
         outcomes: List[Dict[str, Any]] = []
         started: List[str] = []

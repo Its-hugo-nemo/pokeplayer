@@ -1,15 +1,15 @@
-"""V9 navigator, heal skill, runner loop-freedom and replay tests."""
+"""V10 navigator, heal skill, runner loop-freedom and replay tests."""
 from __future__ import annotations
 
 from src.contracts import GameStateV2
 from src.menu_fsms import MenuResult
-from src.v9.ledger import ProgressLedger
-from src.v9.loopguard import LoopGuard
-from src.v9.replay import BattleSample, ReplayHarness, battle_fork_benchmark
-from src.v9.runner import EngineV9
-from src.v9.skills import CatchSkill, HealSkill, NavigateSkill, SkillContext
-from src.v9.world import World
-from tests.v9_fixtures import FakeWorldDriver, make_battle_state, make_mon, make_state
+from src.v10.ledger import ProgressLedger
+from src.v10.loopguard import LoopGuard
+from src.v10.replay import BattleSample, ReplayHarness, battle_fork_benchmark
+from src.v10.runner import EngineV10
+from src.v10.skills import CatchSkill, HealSkill, NavigateSkill, SkillContext
+from src.v10.world import World
+from tests.v10_fixtures import FakeWorldDriver, make_battle_state, make_mon, make_state
 
 WORLD = World.load()
 
@@ -113,23 +113,26 @@ def test_engine_loop_guard_breaks_repeating_task_and_does_not_spin(monkeypatch):
         max_steps_budget = 50
 
         def step(self, ctx):
-            from src.v9.skills import SkillOutcome
+            from src.v10.skills import SkillOutcome
             # Always the same action key with no state progress.
             return SkillOutcome("running", "stuck action", "stuck:same", progress=False, state=state)
 
-    import src.v9.runner as runner_mod
+    import src.v10.runner as runner_mod
     monkeypatch.setattr(runner_mod, "build_skill", lambda *a, **k: StuckSkill())
 
-    eng = EngineV9(bus=None, decoder=driver.decoder, driver=driver, world=WORLD)
-    results = [eng.tick() for _ in range(40)]
-    # The engine must fail each stuck task after the repeated-action guard, blacklist it
-    # and work through alternatives until idle - never spinning on one task forever.
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD)
+    results = [eng.tick() for _ in range(120)]
+    # The engine must bound each stuck task: repeated-action guard stops an attempt,
+    # retries are capped (not permanently banned), then it pauses with a diagnostic.
     failed_events = [o for o in eng.recent_outcomes if o.get("event") == "task_end" and o.get("ok") is False]
     assert failed_events, [r.to_dict() for r in results]
+    paused = [o for o in eng.recent_outcomes if o.get("event") == "task_paused"]
+    assert paused, [r.to_dict() for r in results[-10:]]
     from collections import Counter
     same_per_task = Counter(r.task for r in results if r.action_key == "stuck:same")
-    assert same_per_task and max(same_per_task.values()) <= 3
-    assert results[-1].status == "idle", [r.to_dict() for r in results[-5:]]
+    max_attempts = 3 * (eng.guard.max_task_retries + 1)
+    assert same_per_task and max(same_per_task.values()) <= max_attempts
+    assert results[-1].status in ("idle", "stalled"), [r.to_dict() for r in results[-5:]]
 
 
 def test_engine_checkpoint_only_on_stable_overworld(tmp_path):
@@ -137,15 +140,22 @@ def test_engine_checkpoint_only_on_stable_overworld(tmp_path):
     state.ui_screen = "BATTLE_ACTION"
     driver = FakeWorldDriver(WORLD, state)
     driver.bus = None
-    eng = EngineV9(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, state_dir=tmp_path, checkpoint_every=1)
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, state_dir=tmp_path, checkpoint_every=1)
     assert eng.maybe_checkpoint(state) is None
     state.ui_screen = "OVERWORLD"
     state.field_locked = True
     assert eng.maybe_checkpoint(state) is None
     state.field_locked = False
     # Without a savestate-capable bus it still writes metadata + does not crash.
+    import json
     path = eng.maybe_checkpoint(state)
     assert path is not None and path.endswith("latest.json")
+    meta = json.loads((tmp_path / "checkpoints" / "latest.json").read_text())
+    # Checkpoint payload must carry the skill program counter and guard counters
+    # so a resume does not restart the same failed task from zero.
+    assert "guard" in meta and "program_counter" in meta and "skill" in meta
+    assert "task_steps" in meta["guard"] and "failures" in meta["guard"]
+    assert "pending_failure" in meta
 
 
 def test_replay_harness_and_battle_fork():
@@ -171,3 +181,46 @@ def test_replay_harness_and_battle_fork():
     assert bench["samples"] == 2
     assert abs(bench["agreement"] - 0.5) < 1e-6
     assert bench["totals"]["policy_n"] == 0  # policy outcome metrics are filled by live replay
+
+
+def test_engine_heals_from_live_route3_stuck_state_without_blocking():
+    """Replay of the live v8 stuck state: Route3 (0,9), hurt party, heal to Pewter center.
+
+    v8's auto-heal override ordered navigate_to_map -> blocked by mask every step.
+    v10's static route walks to the real west exit (0,10), crosses, enters the center
+    and heals; no task fails and no action repeats more than twice.
+    """
+    from collections import Counter
+    party = [make_mon(slot=1, hp=65, max_hp=68),
+             make_mon(slot=2, species_id=19, species="Rattata", level=2, hp=0, max_hp=13)]
+    state = make_state(map_name="Route3", x=0, y=9, party=party)
+    driver = FakeWorldDriver(WORLD, state)
+    driver.tick_frames = lambda n=1: None  # type: ignore[attr-defined]
+
+    class FakeHealFSM:
+        def __init__(self, driver):
+            self.driver = driver
+
+        def heal_facing_healer(self, post_heal_overlap=None):
+            st = self.driver.decoder.read_state()
+            for p in st.party:
+                p.hp = p.max_hp
+                p.status = 0
+                p.status_code = "OK"
+            return MenuResult(True, "OK", "Party restored", st), None
+
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD)
+    eng.ctx._fsms["heal"] = FakeHealFSM(driver)
+    results = []
+    for _ in range(60):
+        r = eng.tick()
+        results.append(r)
+        if state.map_name == "PewterCity_PokemonCenter_1F" and state.party[1].hp == 13:
+            break
+    assert state.map_name == "PewterCity_PokemonCenter_1F"
+    assert state.party[1].hp == 13, [r.to_dict() for r in results]
+    assert any("heal" in (o.get("task") or "") for o in eng.recent_outcomes if o.get("event") == "task_start")
+    fails = [o for o in eng.recent_outcomes if o.get("event") == "task_end" and o.get("ok") is False]
+    assert not fails, fails
+    counts = Counter(r.action_key for r in results if r.action_key)
+    assert counts and max(counts.values()) <= 3

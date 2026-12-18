@@ -1,4 +1,4 @@
-"""V9 RAM-derived completion ledger and goal predicates.
+"""V10 RAM-derived completion ledger and goal predicates.
 
 One typed fact store computed from live RAM (plus the static world pack).  The
 LLM never writes to it.  Goals are predicates over this ledger, not prose.
@@ -42,7 +42,7 @@ def is_shiny(pid: int, otid: int) -> bool:
     return (((pid >> 16) ^ (pid & 0xFFFF) ^ (otid >> 16) ^ (otid & 0xFFFF)) & 0xFFFF) < 8
 
 
-class V9MemoryReader:
+class V10MemoryReader:
     """Extra RAM reads the shared v8 decoder does not expose."""
 
     def __init__(self, bus: Any, symbols: Any) -> None:

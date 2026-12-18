@@ -1,14 +1,14 @@
-"""V9 world pack, ledger, loop guard and battle policy tests."""
+"""V10 world pack, ledger, loop guard and battle policy tests."""
 from __future__ import annotations
 
 import pytest
 
-from src.v9.battle_policy import choose_battle_action
-from src.v9.ledger import ProgressLedger, is_shiny
-from src.v9.loopguard import LoopGuard, durable_fingerprint
-from src.v9.planner import Planner, Task, party_needs_healing
-from src.v9.world import World
-from tests.v9_fixtures import make_battle_state, make_mon, make_state, set_flag
+from src.v10.battle_policy import choose_battle_action
+from src.v10.ledger import ProgressLedger, is_shiny
+from src.v10.loopguard import LoopGuard, durable_fingerprint
+from src.v10.planner import Planner, Task, party_needs_healing
+from src.v10.world import World
+from tests.v10_fixtures import make_battle_state, make_mon, make_state, set_flag
 
 WORLD = World.load()
 
@@ -106,8 +106,9 @@ def test_shiny_test_bits():
     assert not is_shiny(0x12345678, 0x00010002)
 
 
-def test_loop_guard_blocks_repeated_action_and_task_until_progress():
-    g = LoopGuard(max_same_action=2, max_no_progress_steps=3)
+def test_loop_guard_blocks_repeated_action_and_bounds_task_retries():
+    g = LoopGuard(max_same_action=2, max_no_progress_steps=3, max_task_retries=2,
+                  task_retry_cooldown_steps=50)
     st = make_state()
     l = ProgressLedger.from_state(st, WORLD, extra={})
     g.begin_step()
@@ -118,18 +119,49 @@ def test_loop_guard_blocks_repeated_action_and_task_until_progress():
     assert not decision.allow and decision.escalate
     # A different state/action is allowed.
     assert g.check_action("b", "fp1", "task").allow
-    # Task failure blacklists only for that ledger fingerprint.
+
+    # Failures are typed and bounded, never a permanent ban.
     g.set_task("task")
-    g.fail_task("task")
-    assert g.task_blocked("task")
-    assert not g.task_blocked("other")
-    # Durable progress (new badge) clears the blacklist implicitly.
-    flags = set_flag(bytes(288), 0x820)
-    st2 = make_state(badges=["Boulder"], flags=flags)
-    l2 = ProgressLedger.from_state(st2, WORLD, extra={}, previous=l)
+    assert g.record_task_failure("task", "no_poke_balls", "poke_balls", "fpA").allow
+    assert g.task_retry_allowed("task", "fpA")
+    # A changed blocking condition resets the retry counter.
+    d = g.record_task_failure("task", "no_poke_balls", "poke_balls", "fpB")
+    assert d.allow and g.failure_for("task").count == 1
+    assert g.record_task_failure("task", "no_poke_balls", "poke_balls", "fpB").allow  # x2
+    d = g.record_task_failure("task", "no_poke_balls", "poke_balls", "fpB")  # x3 > 2
+    assert not d.allow and d.escalate
+    assert not g.task_retry_allowed("task", "fpB")
+    # Cooldown expiry re-allows the same task (no permanent blacklist).
+    for _ in range(51):
+        g.begin_step()
+    assert g.task_retry_allowed("task", "fpB")
+
+
+def test_loop_guard_snapshot_restores_counters():
+    g = LoopGuard(max_task_retries=2)
     g.begin_step()
-    g.observe_ledger(l2)
-    assert not g.task_blocked("task")
+    g.set_task("heal(map=X)")
+    g.record_task_failure("heal(map=X)", "party_needs_healing", "heal", "fp1")
+    g.task_step_bound(100)
+    snap = g.snapshot()
+    g2 = LoopGuard(max_task_retries=2)
+    g2.restore(snap)
+    assert g2.task_steps == 1 and g2.active_task_key == "heal(map=X)"
+    assert g2.failure_for("heal(map=X)").required_state == "heal"
+
+
+def test_planner_maps_required_state_to_prerequisite_task():
+    p = Planner(WORLD)
+    st = make_state(map_name="Route3", party=[make_mon(level=5)])
+    l = ProgressLedger.from_state(st, WORLD, extra={"dex_owned": {7}})
+    req = p.prerequisite_task(st, l, {"reason": "no_poke_balls", "required_state": "poke_balls"})
+    assert req is not None and req.kind == "restock"
+    req = p.prerequisite_task(st, l, {"reason": "party_needs_healing", "required_state": "heal"})
+    assert req is not None and req.kind == "heal"
+    req = p.prerequisite_task(st, l, {"reason": "x", "required_state": "level"})
+    assert req is not None and req.kind == "train"
+    # Unmapped requirement returns None -> bounded retry + diagnostic pause.
+    assert p.prerequisite_task(st, l, {"reason": "party_full", "required_state": "party_full"}) is None
 
 
 def test_loop_guard_no_progress_budget():
@@ -141,6 +173,18 @@ def test_loop_guard_no_progress_budget():
     assert g.no_progress_exceeded()
     g.note_progress()
     assert g.no_progress_steps == 0
+
+
+def test_planner_excludes_unreachable_dex_species():
+    p = Planner(WORLD)
+    st = make_state(map_name="Route3", party=[make_mon(level=40)])
+    l = ProgressLedger.from_state(st, WORLD, extra={"dex_owned": {7}})
+    # Lapras (131) only appears on Four Island in the pack -> unreachable from Route3.
+    assert 131 in p.unreachable_species(l, [131])
+    assert not [m for m, sid, _ in p.catch_candidates(l, [131]) if sid == 131]
+    # Nidoran F (29) has Route3 encounters -> still planned.
+    cands = p.catch_candidates(l, [29])
+    assert cands and cands[0][1] == 29 and cands[0][0] in p.reachable_maps(l)
 
 
 def test_planner_trains_then_challenges_then_explores():

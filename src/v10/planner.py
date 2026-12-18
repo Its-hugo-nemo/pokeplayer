@@ -1,4 +1,4 @@
-"""V9 deterministic task planner (v9.0: no LLM).
+"""V10 deterministic task planner (v10.0: no LLM).
 
 Expands the typed ledger + static world into one bounded task at a time.
 Progression is a static badge/E4-gated list; dex targeting is generic: missing
@@ -103,11 +103,8 @@ class Planner:
             return None
         if not ledger.map_name:
             return missing[0]
-        scored = []
-        for m in missing:
-            route = self.world.find_map_route(ledger.map_name, m)
-            if route is not None:
-                scored.append((len(route), m))
+        dist = self.world.map_distances(ledger.map_name)
+        scored = [(dist[m], m) for m in missing if m in dist]
         if not scored:
             return None
         scored.sort()
@@ -140,11 +137,51 @@ class Planner:
             out.append(int(species_id))
         return sorted(set(out))
 
+    def reachable_maps(self, ledger: ProgressLedger) -> Set[str]:
+        """Maps reachable in the static route graph from the current map.
+
+        Before surf/HM gating exists in the pack, connectivity is the honest
+        approximation of reachability: a species whose only encounter maps are
+        disconnected from the current map is not planned yet, so the planner
+        cannot select a task that would loop against an unimplemented skill.
+        """
+        cur = ledger.map_name
+        if not cur or cur not in self.world.maps:
+            return set(self.world.maps)
+        return set(self.world.map_distances(cur).keys())
+
+    def unreachable_species(self, ledger: ProgressLedger, missing: Iterable[int]) -> Set[int]:
+        """Missing species with no reachable encounter map (excluded from tasks)."""
+        reach = self.reachable_maps(ledger)
+        out: Set[int] = set()
+        for sid in missing:
+            locs = self.world.where_to_find(int(sid), ledger.map_name)
+            if not locs:
+                # Pre-evolution candidates may still be reachable below.
+                cands = self.pre_evolution_candidates(int(sid))
+                if not any(
+                    (pre in ledger.owned_species) or
+                    any(loc["map"] in reach for loc in self.world.where_to_find(pre, ledger.map_name))
+                    for pre in cands
+                ):
+                    out.add(int(sid))
+                continue
+            if not any(loc["map"] in reach for loc in locs):
+                out.add(int(sid))
+        return out
+
     def catch_candidates(self, ledger: ProgressLedger, missing: Iterable[int]) -> List[Tuple[str, int, Dict[str, Any]]]:
-        """(map, species_id, encounter) choices for missing species, nearest first."""
+        """(map, species_id, encounter) choices for missing species, nearest first.
+
+        Locations are intersected with maps reachable from the current map
+        (see :meth:`reachable_maps`); unreachable species stay out until the
+        route graph (or a future HM/skill gate) reaches them.
+        """
+        reach = self.reachable_maps(ledger)
         choices: List[Tuple[int, str, int, Dict[str, Any]]] = []
         for sid in sorted(missing):
-            locs = self.world.where_to_find(int(sid), ledger.map_name)
+            locs = [loc for loc in self.world.where_to_find(int(sid), ledger.map_name)
+                    if loc["map"] in reach]
             if not locs:
                 for pre in self.pre_evolution_candidates(int(sid)):
                     if pre in ledger.owned_species:
@@ -152,7 +189,8 @@ class Planner:
                         choices.append((97, ledger.map_name or "", pre, {"evolve_for": int(sid)}))
                     else:
                         for loc in self.world.where_to_find(pre, ledger.map_name):
-                            choices.append((50, loc["map"], pre, {**loc, "evolve_for": int(sid)}))
+                            if loc["map"] in reach:
+                                choices.append((50, loc["map"], pre, {**loc, "evolve_for": int(sid)}))
                 continue
             for loc in locs:
                 route = self.world.find_map_route(ledger.map_name, loc["map"]) if ledger.map_name in self.world.maps else None
@@ -160,6 +198,37 @@ class Planner:
                 choices.append((cost, loc["map"], int(sid), loc))
         choices.sort(key=lambda t: (t[0], t[1], t[2]))
         return [(m, sid, info) for _, m, sid, info in choices]
+
+    def prerequisite_task(self, state: GameStateV2, ledger: ProgressLedger,
+                          failure: Optional[Dict[str, Any]]) -> Optional[Task]:
+        """Map a failed task's ``required_state`` to the prerequisite task.
+
+        The loop guard never bans the failed task; the planner inserts the
+        prerequisite first (heal, restock, train) and retries the original task
+        on a later selection. Unknown requirements return None so the runner
+        uses bounded retry and then pauses with a diagnostic.
+        """
+        if not failure:
+            return None
+        req = str(failure.get("required_state") or "")
+        reason = str(failure.get("reason") or "")
+        if req in ("heal", "pp_zero", "party_fainted") or reason == "party_needs_healing":
+            heal_map = self.world.heal_map_for(state.map_name or ledger.map_name) or ""
+            return Task("heal", (("map", heal_map),))
+        if req in ("poke_balls", "balls") or reason == "no_poke_balls":
+            mart = self.nearest_mart(state.map_name or ledger.map_name)
+            if mart:
+                return Task("restock", (("map", mart), ("purchases", ((4, 10),))))
+            return None
+        if req in ("level", "under_leveled"):
+            nxt = self.next_major_fight(ledger)
+            if nxt is not None:
+                target = self.level_target(nxt)
+                party_levels = list(ledger.party_levels) or [p.level for p in state.party]
+                if not party_levels or max(party_levels) < target:
+                    return Task("train", (("level_target", target), ("trainer", nxt["name"])))
+            return None
+        return None
 
     # ----- main decision ---------------------------------------------------
     def nearest_mart(self, current_map: str) -> Optional[str]:
@@ -235,8 +304,8 @@ class Planner:
         return None
 
 
-class SupervisorV91:
-    """Event-driven planner hook (not used in v9.0).  Builds a compact digest and
+class SupervisorV101:
+    """Event-driven planner hook (not used in v10.0).  Builds a compact digest and
     validates a returned plan patch against the allowed task set."""
 
     ALLOWED_KINDS = {"heal", "train", "catch", "challenge", "explore", "hunt_if_choice"}

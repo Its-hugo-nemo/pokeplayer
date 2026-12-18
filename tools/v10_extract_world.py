@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the v9 static Kanto world pack from a pret/pokefirered checkout.
+"""Build the v10 static Kanto world pack from a pret/pokefirered checkout.
 
-Usage: python3 tools/v9_extract_world.py /path/to/pokefirered [out.json]
+Usage: python3 tools/v10_extract_world.py /path/to/pokefirered [out.json]
 
 Extracts only data; no ROM is needed.  Maps carry collision (walkable bit rows),
 connections, warps, objects and signs.  Encounter tables are taken from the
@@ -409,6 +409,6 @@ def extract(root: Path, out: Path) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        raise SystemExit("usage: v9_extract_world.py <pokefirered_root> [out.json]")
-    out_path = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parent.parent / "data/v9_world.json"
+        raise SystemExit("usage: v10_extract_world.py <pokefirered_root> [out.json]")
+    out_path = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parent.parent / "data/v10_world.json"
     extract(Path(sys.argv[1]), out_path)

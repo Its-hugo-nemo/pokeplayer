@@ -1,4 +1,4 @@
-"""V9 single-writer task runner.
+"""V10 single-writer task runner.
 
 The runner is the only object that reads RAM, picks a task, executes a skill
 step and writes persistent state.  It has no supervisor thread, no override
@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from ..contracts import GameStateV2
-from .ledger import ProgressLedger, V9MemoryReader
-from .loopguard import LoopGuard, durable_fingerprint
+from .ledger import ProgressLedger, V10MemoryReader
+from .loopguard import GuardDecision, LoopGuard, durable_fingerprint
 from .planner import Planner, Task, party_needs_healing
 from .skills import (
     BattleSkill, ChallengeSkill, HealSkill, NavigateSkill, SkillContext, SkillOutcome,
@@ -45,7 +45,7 @@ class TickResult:
         }
 
 
-class EngineV9:
+class EngineV10:
     def __init__(
         self,
         bus: Any,
@@ -67,17 +67,23 @@ class EngineV9:
         self.bus = bus
         self.rom_ref = rom_ref if rom_ref is not None else getattr(decoder, "rom_ref", None)
         if decoder is None:
+            if symbols is None:
+                from ..symbols import SymbolRegistry
+                cfg_sym = V3Config().sym_path
+                symbols = SymbolRegistry(cfg_sym if cfg_sym.exists() else None)
             if self.rom_ref is None:
                 cfg = V3Config()
                 from ..rom_ref import RomSpeciesRef
-                self.rom_ref = RomSpeciesRef(cfg.rom_path, cfg.sym_path)
+                self.rom_ref = RomSpeciesRef(rom_path=cfg.rom_path,
+                                             map_groups_path=cfg.map_groups_path,
+                                             symbols=symbols)
             decoder = FairPlayRAMDecoder(bus, self.rom_ref, symbols=symbols)
         self.decoder = decoder
         self.symbols = symbols or getattr(decoder, "symbols", None)
         self.driver = driver if driver is not None else FrameDriver(bus, decoder, V2Config())
         self.world = world or World.load()
         self.planner = planner or Planner(self.world)
-        self.memory_reader = V9MemoryReader(bus, self.symbols) if self.symbols is not None else None
+        self.memory_reader = V10MemoryReader(bus, self.symbols) if self.symbols is not None else None
         self.guard = LoopGuard(max_same_action=max_same_action, max_no_progress_steps=max_no_progress_steps)
         self.ctx = SkillContext(self.driver, self.world, self.rom_ref, self.guard)
         self.state_dir = Path(state_dir) if state_dir else None
@@ -93,14 +99,38 @@ class EngineV9:
         self._prev_ledger_fp: Any = None
         self._last_checkpoint_step = -10 ** 9
         self._stall_alerts = 0
+        self._battle_escape_count = 0
+        self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
         if self.state_dir:
-            lp = self.state_dir / "v9_ledger.json"
+            lp = self.state_dir / "v10_ledger.json"
             if lp.exists():
                 try:
                     self._loaded_ledger_persist = json.loads(lp.read_text())
                 except Exception:
                     self._loaded_ledger_persist = None
+            self._restore_checkpoint_counters()
+
+    def _restore_checkpoint_counters(self) -> None:
+        """Restore guard retry/step counters saved with the last checkpoint.
+
+        A resume that loses the skill program counter restarts the same task
+        and re-fails in the same way. The ledger savestate is authoritative
+        for game facts; this restores only the runner's own counters.
+        """
+        if not self.state_dir:
+            return
+        latest = self.state_dir / "checkpoints" / "latest.json"
+        if not latest.exists():
+            return
+        try:
+            meta = json.loads(latest.read_text())
+        except Exception:
+            return
+        if not isinstance(meta, dict):
+            return
+        self.guard.restore(meta.get("guard") or {})
+        self._pending_failure = meta.get("pending_failure")
 
     # ----- state -----------------------------------------------------------
     def _read_extra(self, state: GameStateV2) -> Dict[str, Any]:
@@ -144,15 +174,45 @@ class EngineV9:
         return state, ledger
 
     # ----- helpers ---------------------------------------------------------
-    def _drop_task(self, reason: str, fail: bool = True) -> None:
+    def _drop_task(self, reason: str, fail: bool = True, required_state: str = "",
+                   failure_reason: str = "", state_fp: str = "") -> GuardDecision:
+        """End the active task.
+
+        On failure this records a typed failure ``{reason, required_state}``
+        keyed on the current state fingerprint; it never bans the task. The
+        planner inserts the prerequisite and may retry the task later. Returns
+        the guard decision so callers can emit the paused diagnostic.
+        """
+        decision = GuardDecision(True)
         if self.active_task is not None:
             if fail:
-                self.guard.fail_task(self.active_task.key)
+                decision = self.guard.record_task_failure(
+                    self.active_task.key,
+                    reason=failure_reason or reason,
+                    required_state=required_state,
+                    condition_fp=state_fp,
+                )
+                self._pending_failure = {
+                    "task": self.active_task.key,
+                    "reason": failure_reason or reason,
+                    "required_state": required_state,
+                    "detail": reason,
+                    "paused": not decision.allow,
+                }
+                if not decision.allow:
+                    self.record_outcome({
+                        "event": "task_paused", "task": self.active_task.label,
+                        "reason": reason, "required_state": required_state,
+                        "diagnostic": True,
+                    })
+            else:
+                self.guard.clear_task_failure(self.active_task.key)
             self.record_outcome({"event": "task_end", "task": self.active_task.label, "reason": reason, "ok": not fail})
         self.active_task = None
         self.active_skill = None
         self.active_battle = None
         self.guard.reset_for_new_task()
+        return decision
 
     def record_outcome(self, row: Dict[str, Any]) -> None:
         row.setdefault("step", self.step_count)
@@ -165,7 +225,8 @@ class EngineV9:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         out = self.ledger.persist_dict()
         out["saved_step"] = self.step_count
-        (self.state_dir / "v9_ledger.json").write_text(json.dumps(out, indent=1))
+        out["guard"] = self.guard.snapshot()
+        (self.state_dir / "v10_ledger.json").write_text(json.dumps(out, indent=1))
 
     def maybe_checkpoint(self, state: GameStateV2) -> Optional[str]:
         """Checkpoint only on a stable overworld screen; payload = ledger + task."""
@@ -178,7 +239,7 @@ class EngineV9:
         self._last_checkpoint_step = self.step_count
         ck_dir = self.state_dir / "checkpoints"
         ck_dir.mkdir(parents=True, exist_ok=True)
-        ss_path = ck_dir / f"v9_{self.step_count}.ss1"
+        ss_path = ck_dir / f"v10_{self.step_count}.ss1"
         saved = False
         try:
             saved = bool(self.bus.save_state(str(ss_path)))
@@ -192,10 +253,16 @@ class EngineV9:
             "pos": [state.x, state.y],
             "ledger": self.ledger.persist_dict() if self.ledger else {},
             "task": self.active_task.key if self.active_task else None,
+            "skill": type(self.active_skill).__name__ if self.active_skill else None,
+            # Program counter + retry counters: a resume that loses them
+            # restarts the same task instead of continuing its program.
+            "program_counter": self.guard.task_steps,
+            "guard": self.guard.snapshot(),
+            "pending_failure": self._pending_failure,
         }
         (ck_dir / "latest.json").write_text(json.dumps(meta, indent=1))
         # Keep the newest 5 checkpoints.
-        files = sorted(ck_dir.glob("v9_*.ss1"), key=lambda p: p.stat().st_mtime)
+        files = sorted(ck_dir.glob("v10_*.ss1"), key=lambda p: p.stat().st_mtime)
         for old in files[:-5]:
             try:
                 old.unlink()
@@ -248,15 +315,22 @@ class EngineV9:
             guard = self.guard.check_action(key, state_fp, "overworld_screen")
             if not guard.allow:
                 self._stall_alerts += 1
-                # Wait frames without input to let animations/scripts finish; stop after 3.
-                if self._stall_alerts >= 3:
-                    return TickResult(self.step_count, "stalled",
-                                      f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
-                try:
-                    self.bus.tick_frames(30)
-                except Exception:
-                    pass
-                return TickResult(self.step_count, "running", "waiting out unresponsive screen", skill="overworld_screen")
+                # Escalate with a DIFFERENT input first (B cancels prompts), then wait
+                # frames, then stop sending input entirely rather than looping.
+                if self._stall_alerts == 1:
+                    _, s2 = self.driver.tap_button("B", max_frames=45)
+                    return self._tick_tail(s2, "running", "screen unchanged: B pressed once",
+                                           "overworld_screen", action_key=f"screen_b:{state.ui_screen}",
+                                           progress=True, extra_checkpoint=False)
+                if self._stall_alerts == 2:
+                    try:
+                        self.driver.wait_until(lambda s: False, max_frames=30)
+                    except Exception:
+                        pass
+                    return TickResult(self.step_count, "running", "waiting out unresponsive screen",
+                                      skill="overworld_screen")
+                return TickResult(self.step_count, "stalled",
+                                  f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
             self._stall_alerts = 0
             before = (state.ui_screen, state.dialogue)
             btn = "B" if self._dialogue_is_choice(state.dialogue) and "yes" in (state.dialogue or "").lower() and "no" not in (state.dialogue or "").lower() else "A"
@@ -322,11 +396,19 @@ class EngineV9:
         if not st.in_battle:
             self.record_outcome({"event": "battle_end", "detail": out.detail, "turns": skill.turns})
             self.active_battle = None
+            self._battle_escape_count = 0
             return self._tick_tail(st, "done", out.detail, "battle", action_key=out.action_key,
                                    progress=True, extra_checkpoint=False, task=pre_task)
         decision = self.guard.check_action(out.action_key, before_fp, self.active_task.key if self.active_task else "battle")
         if not decision.allow:
-            self.record_outcome({"event": "battle_loop_escape", "task": pre_task, "reason": decision.reason})
+            self._battle_escape_count += 1
+            self.record_outcome({"event": "battle_loop_escape", "task": pre_task,
+                                 "reason": decision.reason, "n": self._battle_escape_count})
+            if self._battle_escape_count > 4:
+                # Stop sending inputs on a battle screen that ignores every distinct action.
+                return self._tick_tail(st, "stalled", f"battle unresponsive after {self._battle_escape_count} escapes",
+                                       "battle", action_key="battle:stalled", progress=True,
+                                       extra_checkpoint=False, task=pre_task)
             self._unstick_battle(st)
             try:
                 st2 = self.decoder.read_state()
@@ -334,7 +416,8 @@ class EngineV9:
                 st2 = st
             self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=True)
             return self._tick_tail(st2, "running", f"loop escape: {decision.reason}", "battle",
-                                   action_key="battle:unstick", progress=True, extra_checkpoint=False, task=pre_task)
+                                   action_key=f"battle:unstick:{self._battle_escape_count}", progress=True,
+                                   extra_checkpoint=False, task=pre_task)
         return self._tick_tail(st, "running", out.detail, "battle", action_key=out.action_key,
                                progress=out.progress, extra_checkpoint=False, task=pre_task)
 
@@ -383,25 +466,38 @@ class EngineV9:
             return self._advance_overworld_screen(state, ledger, state_fp)
 
         # 3. Stable overworld: task + skill step, single writer.
-        if self.active_task is not None and self.guard.task_blocked(self.active_task.key):
-            self._drop_task("task blacklisted after failure", fail=False)
         if self.active_task is None or self.active_skill is None:
             blocked: Set[str] = set()
             chosen: Optional[Task] = None
-            while True:
+            # A typed failure from the previous task: insert its prerequisite
+            # first (heal, restock, train). The failed task itself stays
+            # selectable — retries are bounded by the guard, not banned.
+            prereq = self.planner.prerequisite_task(state, ledger, self._pending_failure)
+            if prereq is not None and self.guard.task_retry_allowed(prereq.key, state_fp):
+                chosen = prereq
+                self._pending_failure = None
+            while chosen is None:
                 cand = self.planner.next_task(state, ledger, blocked_keys=blocked)
                 if cand is None:
                     break
-                if self.guard.task_blocked(cand.key):
+                if not self.guard.task_retry_allowed(cand.key, state_fp):
                     blocked.add(cand.key)
                     continue
                 chosen = cand
-                break
+                self._pending_failure = None
             if chosen is None:
-                return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates blocked)",
+                if self._pending_failure and self._pending_failure.get("paused"):
+                    return self._tick_tail(
+                        state, "stalled",
+                        f"task paused: {self._pending_failure.get('reason')} "
+                        f"(needs {self._pending_failure.get('required_state') or 'unknown prerequisite'})",
+                        "planner", action_key="planner:paused", progress=False,
+                        extra_checkpoint=False)
+                return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates waiting)",
                                        "planner", action_key="idle", progress=True, extra_checkpoint=False)
             self.active_task = chosen
             self.active_skill = build_skill(chosen, state, self.world, ledger)
+            self._battle_escape_count = 0
             self.guard.set_task(chosen.key)
             self.guard.reset_for_new_task()
             self.record_outcome({"event": "task_start", "task": chosen.label})
@@ -415,7 +511,8 @@ class EngineV9:
 
         decision = self.guard.check_action(out.action_key, before_fp, task.key)
         if not decision.allow:
-            self._drop_task(f"loop guard: {decision.reason}", fail=True)
+            self._drop_task(f"loop guard: {decision.reason}", fail=True,
+                            failure_reason="repeated_action", state_fp=state_fp)
             return self._tick_tail(st, "running", f"loop guard stopped task: {decision.reason}", task.kind,
                                    action_key=out.action_key, progress=False, extra_checkpoint=False,
                                    task=task.label)
@@ -423,20 +520,30 @@ class EngineV9:
         if out.status == "done" or out.done:
             self.record_outcome({"event": "task_done", "task": task.label, "detail": out.detail})
             self._drop_task(out.detail, fail=False)
+            self._pending_failure = None
             return self._tick_tail(st, "done", out.detail, task.kind, action_key=out.action_key,
                                    progress=True, extra_checkpoint=False, task=task.label)
         if out.status in ("failed", "blocked"):
             self.record_outcome({"event": "task_fail", "task": task.label, "detail": out.detail,
-                                 "status": out.status})
-            self._drop_task(f"{out.status}: {out.detail}", fail=True)
-            return self._tick_tail(st, "running", f"task {out.status}: {out.detail}",
-                                   task.kind, action_key=out.action_key, progress=False,
-                                   extra_checkpoint=False, task=task.label)
+                                 "status": out.status, "reason": out.reason,
+                                 "required_state": out.required_state})
+            guard_dec = self._drop_task(
+                f"{out.status}: {out.detail}", fail=True,
+                required_state=out.required_state,
+                failure_reason=out.reason or out.action_key or out.status,
+                state_fp=state_fp,
+            )
+            return self._tick_tail(
+                st, "running" if guard_dec.allow else "stalled",
+                f"task {out.status}: {out.detail}" + ("" if guard_dec.allow else " (paused, retries exhausted)"),
+                task.kind, action_key=out.action_key, progress=False,
+                extra_checkpoint=False, task=task.label)
 
         if not out.progress:
             self.guard.note_step_without_progress()
             if self.guard.no_progress_exceeded():
-                self._drop_task(f"no progress for {self.guard.no_progress_steps} steps", fail=True)
+                self._drop_task(f"no progress for {self.guard.no_progress_steps} steps", fail=True,
+                                failure_reason="no_progress", state_fp=state_fp)
                 return self._tick_tail(st, "running", "no-progress budget exceeded; task failed",
                                        task.kind, action_key=out.action_key, progress=False, extra_checkpoint=False,
                                        task=task.label)
@@ -445,7 +552,8 @@ class EngineV9:
 
         budget = int(getattr(skill, "max_steps_budget", 400))
         if self.guard.task_step_bound(budget):
-            self._drop_task(f"step budget {budget} exceeded", fail=True)
+            self._drop_task(f"step budget {budget} exceeded", fail=True,
+                            failure_reason="step_budget", state_fp=state_fp)
             return self._tick_tail(st, "running", f"task step budget {budget} exceeded",
                                    task.kind, action_key=out.action_key, progress=False, extra_checkpoint=False,
                                    task=task.label)

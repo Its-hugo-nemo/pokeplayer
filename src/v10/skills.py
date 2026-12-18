@@ -1,4 +1,4 @@
-"""V9 deterministic skills.
+"""V10 deterministic skills.
 
 Every skill is a resumable step function over the live state.  Skills never
 change the plan or write each other's state; they return a structured outcome.
@@ -25,6 +25,10 @@ class SkillOutcome:
     progress: bool = False
     state: Optional[GameStateV2] = None
     done: bool = False
+    # Typed failure for the planner: what was missing so it can insert the
+    # prerequisite task (heal, poke_balls, level, party_full, money...).
+    reason: str = ""
+    required_state: str = ""
 
 
 class SkillContext:
@@ -693,7 +697,8 @@ class TrainSkill:
         if st.ui_screen != "OVERWORLD" or st.field_locked:
             return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "train:ui")
         if party_needs_healing(st, ctx.ledger):
-            return SkillOutcome("blocked", "party needs healing", "train:heal")
+            return SkillOutcome("blocked", "party needs healing", "train:heal",
+                                reason="party_needs_healing", required_state="heal")
         if self.evolve_for and ctx.ledger is not None and self.evolve_for in ctx.ledger.owned_species:
             return SkillOutcome("done", f"evolved/obtained {self.evolve_for}", "train:evolve", progress=True, done=True)
         levels = [int(p.level) for p in st.party if not getattr(p, "is_egg", False)]
@@ -771,9 +776,11 @@ class CatchSkill:
         if st.ui_screen != "OVERWORLD" or st.field_locked:
             return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "catch:ui")
         if not any(b.qty > 0 for b in st.bag.poke_balls):
-            return SkillOutcome("blocked", "no Poke Balls", "catch:noballs")
+            return SkillOutcome("blocked", "no Poke Balls", "catch:noballs",
+                                reason="no_poke_balls", required_state="poke_balls")
         if len([p for p in st.party if not getattr(p, "is_egg", False)]) >= 6:
-            return SkillOutcome("blocked", "party full", "catch:partyfull")
+            return SkillOutcome("blocked", "party full", "catch:partyfull",
+                                reason="party_full", required_state="party_full")
         tmap = self._resolve_map(ctx)
         if not tmap:
             return SkillOutcome("failed", "no reachable grass map", "catch:nomap")

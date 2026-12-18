@@ -1,4 +1,4 @@
-"""V9 deterministic battle policy (no LLM in routine battles).
+"""V10 deterministic battle policy (no LLM in routine battles).
 
 Takes the fair-play advisory produced by ``FairPlayBattleAdvisor`` and returns
 one executable action dict for ``ActionExecutorV3.execute``.  Gym leaders and

@@ -1,6 +1,6 @@
-"""V9 static Kanto world model and route planning.
+"""V10 static Kanto world model and route planning.
 
-Data comes from ``data/v9_world.json`` (built by tools/v9_extract_world.py).  The
+Data comes from ``data/v10_world.json`` (built by tools/v10_extract_world.py).  The
 world model is read-only and deterministic: collision, connections, warps, NPCs,
 encounters and major trainers all have one source of truth.
 """
@@ -19,7 +19,7 @@ DIRS: Dict[str, Tuple[int, int]] = {
     "RIGHT": (1, 0),
 }
 OPPOSITE = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
-DEFAULT_WORLD_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "v9_world.json"
+DEFAULT_WORLD_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "v10_world.json"
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -171,6 +171,7 @@ class World:
                         "max_level": int(e.get("max_level", 0) or 0),
                     })
         self._edge_cache: Dict[str, List[MapEdge]] = {}
+        self._route_graph_cache: Dict[str, Tuple[Dict[str, int], Dict[str, Tuple[str, MapEdge]]]] = {}
 
     # ----- loading ---------------------------------------------------------
     @classmethod
@@ -369,20 +370,16 @@ class World:
         self._edge_cache[map_name] = edges
         return edges
 
-    def find_map_route(self, start_map: str, goal_map: str) -> Optional[List[MapEdge]]:
-        """Dijkstra over the map graph.  Returns the edges to traverse."""
-        if start_map == goal_map:
-            return []
-        if start_map not in self.maps or goal_map not in self.maps:
-            return None
+    def _route_graph(self, start_map: str) -> Tuple[Dict[str, int], Dict[str, Tuple[str, MapEdge]]]:
+        cached = self._route_graph_cache.get(start_map)
+        if cached is not None:
+            return cached
         dist: Dict[str, int] = {start_map: 0}
         prev: Dict[str, Tuple[str, MapEdge]] = {}
         heap: List[Tuple[int, int, str]] = [(0, 0, start_map)]
         counter = 1
         while heap:
             d, _, cur = heapq.heappop(heap)
-            if cur == goal_map:
-                break
             if d != dist.get(cur):
                 continue
             for e in self._edges_from(cur):
@@ -394,6 +391,23 @@ class World:
                     prev[e.to_map] = (cur, e)
                     counter += 1
                     heapq.heappush(heap, (nd, counter, e.to_map))
+        result = (dist, prev)
+        if len(self._route_graph_cache) < 64:
+            self._route_graph_cache[start_map] = result
+        return result
+
+    def map_distances(self, start_map: str) -> Dict[str, int]:
+        if start_map not in self.maps:
+            return {}
+        return self._route_graph(start_map)[0]
+
+    def find_map_route(self, start_map: str, goal_map: str) -> Optional[List[MapEdge]]:
+        """Dijkstra over the map graph (cached per start map)."""
+        if start_map == goal_map:
+            return []
+        if start_map not in self.maps or goal_map not in self.maps:
+            return None
+        dist, prev = self._route_graph(start_map)
         if goal_map not in dist:
             return None
         hops: List[MapEdge] = []
