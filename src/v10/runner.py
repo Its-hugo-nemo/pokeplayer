@@ -24,6 +24,16 @@ from .skills import (
 from .world import World
 
 _CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")
+SETTLE_READS = 3
+SETTLE_MAX_FRAMES = 20
+MAX_OVERWORLD_NO_CHANGE_A = 6
+
+
+def _screen_settle_sig(state: GameStateV2) -> Tuple[str, str]:
+    """Return the screen-settle signature; includes dialogue for BATTLE_TEXT."""
+    if state.ui_screen == "BATTLE_TEXT":
+        return (state.ui_screen, state.dialogue or "")
+    return (state.ui_screen, "")
 
 
 @dataclass
@@ -97,8 +107,10 @@ class EngineV10:
         self.recent_outcomes: Deque[Dict[str, Any]] = deque(maxlen=16)
         self._prev_in_battle = False
         self._prev_ledger_fp: Any = None
+        self._prev_screen_sig: Optional[Tuple[str, str]] = None
         self._last_checkpoint_step = -10 ** 9
         self._stall_alerts = 0
+        self._overworld_no_change_presses = 0
         self._battle_escape_count = 0
         self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
@@ -271,6 +283,67 @@ class EngineV10:
         self.save_persist()
         return str(ck_dir / "latest.json")
 
+    def _settle_screen(
+        self, state: GameStateV2, max_frames: int = SETTLE_MAX_FRAMES
+    ) -> Tuple[bool, GameStateV2]:
+        """Wait for ui_screen (and dialogue on BATTLE_TEXT) to persist for SETTLE_READS reads.
+
+        Why: the RAM decoder can emit transient BATTLE_TEXT or transitional menu
+        frames while a menu opens or closes over several frames. Acting on a
+        1-frame blip sends A into the next menu or stalls LoopGuard.
+
+        RAM postcondition / observable: ``SETTLE_READS`` (3) consecutive
+        ``read_state()`` calls separated by frame advances yield the same
+        ``(ui_screen, dialogue if BATTLE_TEXT else "")`` signature without
+        pressing any button.
+        """
+        last_sig: Optional[Tuple[str, str]] = None
+        streak = 0
+        reads = 0
+
+        def _is_settled(st: GameStateV2) -> bool:
+            nonlocal last_sig, streak, reads
+            reads += 1
+            sig = _screen_settle_sig(st)
+            if sig == last_sig:
+                streak += 1
+            else:
+                last_sig = sig
+                streak = 1
+            return streak >= SETTLE_READS
+
+        ok, settled_state = self.driver.wait_until(_is_settled, max_frames=max_frames, poll_every_frames=1)
+        # Fallback for minimal test stubs whose wait_until invokes the predicate
+        # only once without stepping frames.
+        if not ok and reads == 1:
+            for _ in range(SETTLE_READS - 1):
+                settled_state = self.decoder.read_state()
+                ok = _is_settled(settled_state)
+                if ok:
+                    break
+        return ok, settled_state
+
+    def _settle_dialogue_change(
+        self, st: GameStateV2, before: Tuple[str, str], max_frames: int = 20
+    ) -> Tuple[bool, GameStateV2]:
+        """Allow non-choice dialogue to finish printing after an A press.
+
+        Why: in Gen 3, pressing A on overworld narration can take several frames
+        before the text buffer or ui_screen updates; checking only the immediate
+        frame causes false LoopGuard stalls.
+
+        RAM postcondition / observable: ``(ui_screen, dialogue) != before`` on
+        the initial post-tap state or within ``max_frames`` of ``wait_until``.
+        """
+        if (st.ui_screen, st.dialogue or "") != before:
+            return True, st
+        ok, st2 = self.driver.wait_until(
+            lambda s: (s.ui_screen, s.dialogue or "") != before,
+            max_frames=max_frames,
+            poll_every_frames=1,
+        )
+        return ok, st2
+
     @staticmethod
     def _dialogue_is_choice(text: str) -> bool:
         return bool(re.search(r"\?|yes|no\b", (text or "").lower())) and "what will" not in (text or "").lower()
@@ -311,31 +384,101 @@ class EngineV10:
                                    "menu", action_key=f"close:{state.ui_screen}", progress=ok, extra_checkpoint=False)
         # Field locked / dialogue / prompt screens in the overworld.
         if state.ui_screen != "OVERWORLD" or state.field_locked:
+            is_choice = self._dialogue_is_choice(state.dialogue)
+            before = (state.ui_screen, state.dialogue or "")
             key = f"overworld_screen:{state.ui_screen}:{(state.dialogue or '')[:40]}"
+
+            if not is_choice and self._overworld_no_change_presses >= MAX_OVERWORLD_NO_CHANGE_A:
+                return self._tick_tail(
+                    state, "stalled",
+                    f"non-choice dialogue unresponsive after {self._overworld_no_change_presses} A presses ({state.ui_screen})",
+                    "overworld_screen",
+                    action_key=f"stalled:{state.ui_screen}",
+                    progress=False,
+                    extra_checkpoint=False,
+                )
+
             guard = self.guard.check_action(key, state_fp, "overworld_screen")
             if not guard.allow:
                 self._stall_alerts += 1
-                # Escalate with a DIFFERENT input first (B cancels prompts), then wait
-                # frames, then stop sending input entirely rather than looping.
-                if self._stall_alerts == 1:
-                    _, s2 = self.driver.tap_button("B", max_frames=45)
-                    return self._tick_tail(s2, "running", "screen unchanged: B pressed once",
-                                           "overworld_screen", action_key=f"screen_b:{state.ui_screen}",
-                                           progress=True, extra_checkpoint=False)
-                if self._stall_alerts == 2:
-                    try:
-                        self.driver.wait_until(lambda s: False, max_frames=30)
-                    except Exception:
-                        pass
-                    return TickResult(self.step_count, "running", "waiting out unresponsive screen",
-                                      skill="overworld_screen")
-                return TickResult(self.step_count, "stalled",
-                                  f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
+                if is_choice:
+                    # Escalate with a DIFFERENT input first (B cancels prompts), then wait
+                    # frames, then stop sending input entirely rather than looping.
+                    if self._stall_alerts == 1:
+                        _, s2 = self.driver.tap_button("B", max_frames=45)
+                        return self._tick_tail(s2, "running", "screen unchanged: B pressed once",
+                                               "overworld_screen", action_key=f"screen_b:{state.ui_screen}",
+                                               progress=True, extra_checkpoint=False)
+                    if self._stall_alerts == 2:
+                        try:
+                            self.driver.wait_until(lambda s: False, max_frames=30)
+                        except Exception:
+                            pass
+                        return TickResult(self.step_count, "running", "waiting out unresponsive screen",
+                                          skill="overworld_screen")
+                    return TickResult(self.step_count, "stalled",
+                                      f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
+                # Non-choice narration: never press B. Wait for text to settle first;
+                # if still unchanged, allow bounded A presses up to MAX_OVERWORLD_NO_CHANGE_A.
+                ok_wait, s_wait = self.driver.wait_until(
+                    lambda s: (s.ui_screen, s.dialogue or "") != before,
+                    max_frames=20,
+                    poll_every_frames=1,
+                )
+                if ok_wait:
+                    self._stall_alerts = 0
+                    self._overworld_no_change_presses = 0
+                    return self._tick_tail(
+                        s_wait, "done",
+                        f"advanced {state.ui_screen} -> {s_wait.ui_screen}",
+                        "overworld_screen",
+                        action_key=f"settle_wait:{state.ui_screen}",
+                        progress=True,
+                        extra_checkpoint=False,
+                    )
+                _, st = self.driver.tap_button("A", max_frames=45)
+                changed, st = self._settle_dialogue_change(st, before)
+                if changed:
+                    self._stall_alerts = 0
+                    self._overworld_no_change_presses = 0
+                    return self._tick_tail(
+                        st, "done",
+                        f"advanced {state.ui_screen} -> {st.ui_screen}",
+                        "overworld_screen",
+                        action_key=f"{key}:retry:{self._overworld_no_change_presses}",
+                        progress=True,
+                        extra_checkpoint=False,
+                    )
+                self._overworld_no_change_presses += 1
+                if self._overworld_no_change_presses >= MAX_OVERWORLD_NO_CHANGE_A:
+                    return self._tick_tail(
+                        st, "stalled",
+                        f"non-choice dialogue unresponsive after {self._overworld_no_change_presses} A presses ({state.ui_screen})",
+                        "overworld_screen",
+                        action_key=f"stalled:{state.ui_screen}",
+                        progress=False,
+                        extra_checkpoint=False,
+                    )
+                return self._tick_tail(
+                    st, "running",
+                    f"dialogue unchanged after A ({self._overworld_no_change_presses}/{MAX_OVERWORLD_NO_CHANGE_A})",
+                    "overworld_screen",
+                    action_key=f"{key}:retry:{self._overworld_no_change_presses}",
+                    progress=False,
+                    extra_checkpoint=False,
+                )
+
             self._stall_alerts = 0
-            before = (state.ui_screen, state.dialogue)
-            btn = "B" if self._dialogue_is_choice(state.dialogue) and "yes" in (state.dialogue or "").lower() and "no" not in (state.dialogue or "").lower() else "A"
+            btn = "B" if is_choice and "yes" in (state.dialogue or "").lower() and "no" not in (state.dialogue or "").lower() else "A"
             _, st = self.driver.tap_button(btn, max_frames=45)
-            changed = (st.ui_screen, st.dialogue) != before
+            if is_choice:
+                changed = (st.ui_screen, st.dialogue or "") != before
+            else:
+                changed, st = self._settle_dialogue_change(st, before)
+            if changed:
+                self._overworld_no_change_presses = 0
+            elif btn == "A":
+                self._overworld_no_change_presses += 1
             return self._tick_tail(st, "done" if changed else "running",
                                    f"advanced {state.ui_screen} -> {st.ui_screen}", "overworld_screen",
                                    action_key=key, progress=changed, extra_checkpoint=False)
@@ -350,11 +493,26 @@ class EngineV10:
         return "fight", None, False
 
     def _unstick_battle(self, state: GameStateV2) -> None:
-        """Deterministic last-resort for a repeated battle action (never repeats it)."""
+        """Deterministic last-resort for a repeated battle action (never repeats it).
+
+        Why: when LoopGuard blocks a repeated battle action, tapping A immediately
+        on a lingering BATTLE_TEXT frame can land in the next menu. Waiting ~20
+        frames first lets animated text/menus finish before falling back to A.
+
+        RAM postcondition / observable: for BATTLE_TEXT, either ``ui_screen`` or
+        ``dialogue`` changes within 20 frames, or a single ``A`` tap is sent.
+        """
         try:
             bf = self.ctx.fsm("battle")
             if state.ui_screen == "BATTLE_TEXT":
-                self.driver.tap_button("A", max_frames=45)
+                before_dialogue = state.dialogue
+                ok, _ = self.driver.wait_until(
+                    lambda s: s.ui_screen != "BATTLE_TEXT" or s.dialogue != before_dialogue,
+                    max_frames=20,
+                    poll_every_frames=1,
+                )
+                if not ok:
+                    self.driver.tap_button("A", max_frames=45)
                 return
             if state.ui_screen == "PARTY_MENU":
                 if state.battle and state.battle.active_own_slots:
@@ -432,7 +590,7 @@ class EngineV10:
             self.guard.note_step_without_progress()
         res = TickResult(
             self.step_count, status, detail, task=task or (self.active_task.label if self.active_task else None),
-            skill=skill, action_key=action_key,
+            skill=skill, action_key=action_key, stalled=(status == "stalled"),
             ledger={"goals": {k: v["done"] for k, v in self.ledger.goals(self.world).items()}} if self.ledger else None,
         )
         if extra_checkpoint:
@@ -448,9 +606,15 @@ class EngineV10:
         self.ctx.ledger = ledger
         self.guard.observe_ledger(ledger)
         fp_durable = durable_fingerprint(ledger)
-        if self._prev_ledger_fp is not None and fp_durable != self._prev_ledger_fp:
+        screen_sig = (state.ui_screen, state.dialogue or "")
+        if (
+            (self._prev_ledger_fp is not None and fp_durable != self._prev_ledger_fp)
+            or (self._prev_screen_sig is not None and screen_sig != self._prev_screen_sig)
+        ):
             self._stall_alerts = 0
+            self._overworld_no_change_presses = 0
         self._prev_ledger_fp = fp_durable
+        self._prev_screen_sig = screen_sig
         state_fp = self._state_fp(state, ledger)
 
         if not state.in_game:
@@ -459,11 +623,32 @@ class EngineV10:
 
         # 1. Active battle (forced switch, moves, catch/flee, continue).
         if state.in_battle and state.battle is not None:
-            return self._step_battle(state, ledger, state_fp)
+            settled, st = self._settle_screen(state)
+            if not settled:
+                return self._tick_tail(st, "running", "settling screen...", "battle",
+                                       action_key=f"settle:{st.ui_screen}", progress=False, extra_checkpoint=False)
+            if not st.in_game:
+                self._prev_in_battle = False
+                return TickResult(self.step_count, "blocked", f"not in game ({st.ui_screen})", skill="idle")
+            if st.in_battle and st.battle is not None:
+                self.ctx.state = st
+                return self._step_battle(st, ledger, self._state_fp(st, ledger))
+            state = st
+            self.ctx.state = state
+            state_fp = self._state_fp(state, ledger)
 
         # 2. Modal overworld screens (evolution, naming, menus, dialogue, prompts).
         if state.ui_screen != "OVERWORLD" or state.field_locked:
-            return self._advance_overworld_screen(state, ledger, state_fp)
+            if state.ui_screen != "OVERWORLD":
+                settled, st = self._settle_screen(state)
+                if not settled:
+                    return self._tick_tail(st, "running", "settling screen...", "overworld_screen",
+                                           action_key=f"settle:{st.ui_screen}", progress=False, extra_checkpoint=False)
+                state = st
+                self.ctx.state = state
+                state_fp = self._state_fp(state, ledger)
+            if state.ui_screen != "OVERWORLD" or state.field_locked:
+                return self._advance_overworld_screen(state, ledger, state_fp)
 
         # 3. Stable overworld: task + skill step, single writer.
         if self.active_task is None or self.active_skill is None:
