@@ -51,6 +51,14 @@ def _parse_xy(key: str) -> Tuple[int, int]:
     return int(sx), int(sy)
 
 
+# MB_IMPASSABLE_* metatile behaviors: blocked leaving direction from that tile.
+IMPASSABLE_BEHAVIOR_DIRS: Dict[int, Tuple[str, ...]] = {
+    0x30: ("RIGHT",), 0x31: ("LEFT",), 0x32: ("UP",), 0x33: ("DOWN",),
+    0x34: ("RIGHT", "UP"), 0x35: ("LEFT", "UP"),
+    0x36: ("RIGHT", "DOWN"), 0x37: ("LEFT", "DOWN"),
+}
+
+
 def elevation_compatible(e1: int, e2: int) -> bool:
     """Gen 3 elevation crossing rule: 0 and 15 act as bridge/transition levels."""
     return e1 == e2 or e1 in (0, 15) or e2 in (0, 15)
@@ -67,6 +75,7 @@ class TileRecord:
     is_hole: bool = False
     is_warp: bool = False
     visited: bool = False
+    blocked_dirs: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {"w": self.walkable}
@@ -86,6 +95,8 @@ class TileRecord:
             d["wp"] = True
         if self.visited:
             d["v"] = True
+        if self.blocked_dirs:
+            d["bd"] = list(self.blocked_dirs)
         return d
 
     @classmethod
@@ -100,6 +111,7 @@ class TileRecord:
             is_hole=bool(d.get("h", False)),
             is_warp=bool(d.get("wp", False)),
             visited=bool(d.get("v", False)),
+            blocked_dirs=tuple(d.get("bd", ()) or ()),
         )
 
 
@@ -480,6 +492,7 @@ class SemanticAtlas:
                     is_hole=vt.is_hole,
                     is_warp=vt.is_warp_tile,
                     visited=(vt.x == state.x and vt.y == state.y),
+                    blocked_dirs=IMPASSABLE_BEHAVIOR_DIRS.get(vt.behavior, ()),
                 )
             else:
                 existing.walkable = vt.walkable
@@ -490,6 +503,7 @@ class SemanticAtlas:
                 existing.spin_dir = vt.spin_dir
                 existing.is_hole = vt.is_hole
                 existing.is_warp = existing.is_warp or vt.is_warp_tile
+                existing.blocked_dirs = IMPASSABLE_BEHAVIOR_DIRS.get(vt.behavior, ())
                 if vt.x == state.x and vt.y == state.y:
                     existing.visited = True
 
@@ -833,6 +847,8 @@ class SemanticAtlas:
         out: List[PathStep] = []
 
         for dname, (dx, dy) in DIRS.items():
+            if cur is not None and dname in cur.blocked_dirs:
+                continue
             nx, ny = x + dx, y + dy
             nt = ma.tiles.get(_xy_key(nx, ny))
             if nt is None:

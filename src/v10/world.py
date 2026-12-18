@@ -24,6 +24,19 @@ DIRS: Dict[str, Tuple[int, int]] = {
 }
 OPPOSITE = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
 CHAR_LEDGE_DIR: Dict[str, str] = {"N": "UP", "S": "DOWN", "W": "LEFT", "E": "RIGHT"}
+# Directional metatile barriers (MB_IMPASSABLE_* 0x30-0x37): the tile is
+# walkable, but leaving it in the listed direction is refused by the engine
+# (e.g. MtMoon_B2F row 14 has MB_IMPASSABLE_NORTH so paths cannot step UP there).
+IMPASSABLE_CHAR_DIRS: Dict[str, Tuple[str, ...]] = {
+    "→": ("RIGHT",),
+    "←": ("LEFT",),
+    "↑": ("UP",),
+    "↓": ("DOWN",),
+    "↗": ("RIGHT", "UP"),
+    "↖": ("LEFT", "UP"),
+    "↘": ("RIGHT", "DOWN"),
+    "↙": ("LEFT", "DOWN"),
+}
 DEFAULT_WORLD_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "v10_world.json"
 
 
@@ -91,13 +104,27 @@ class WorldMap:
     map_type: str = ""
     region: str = ""
     ledges: Optional[List[str]] = None
+    impassable: Optional[List[str]] = None
 
     def __post_init__(self) -> None:
         if self.ledges is not None:
             self.ledges = _normalize_ledges(self.ledges, self.width, self.height)
+        if self.impassable is not None:
+            self.impassable = _normalize_ledges(self.impassable, self.width, self.height)
 
     def in_bounds(self, x: int, y: int) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height
+
+    def blocked_dirs(self, x: int, y: int) -> Tuple[str, ...]:
+        """Directions refused by the tile's MB_IMPASSABLE_* behavior."""
+        if not self.impassable or not self.in_bounds(x, y):
+            return ()
+        if y >= len(self.impassable) or x >= len(self.impassable[y]):
+            return ()
+        return IMPASSABLE_CHAR_DIRS.get(self.impassable[y][x], ())
+
+    def direction_blocked(self, x: int, y: int, direction: str) -> bool:
+        return str(direction).upper() in self.blocked_dirs(x, y)
 
     def ledge_at(self, x: int, y: int) -> Optional[str]:
         """Return jump direction ('UP'|'DOWN'|'LEFT'|'RIGHT') if (x, y) is a one-way ledge, else None."""
@@ -204,6 +231,7 @@ class World:
                 map_type=m.get("map_type", ""),
                 region=m.get("region", ""),
                 ledges=m.get("ledges"),
+                impassable=m.get("impassable"),
             )
         self.major_trainers: List[dict] = list(pack.get("major_trainers", []))
         self.trainer_names: Dict[str, str] = dict(pack.get("trainer_names", {}))
@@ -335,6 +363,8 @@ class World:
         """Yield reachable next tiles from ``pos`` (1-tile walks and 2-tile one-way ledge jumps)."""
         cx, cy = pos
         for d, (dx, dy) in DIRS.items():
+            if m.direction_blocked(cx, cy, d):
+                continue
             nx, ny = cx + dx, cy + dy
             if m.in_bounds(nx, ny) and (nx, ny) not in avoid and (nx, ny) not in warp_tiles:
                 if (nx, ny) == goal:

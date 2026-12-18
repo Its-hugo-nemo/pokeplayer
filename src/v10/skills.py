@@ -160,8 +160,11 @@ def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8)
             # Remember the blocking tile for this map: the static pack can mark it
             # walkable while a live NPC/remaining object stands there (fossil
             # corridor on Mt Moon B2F, scientist NPCs). Later paths avoid it.
-            if ctx.world is not None:
-                ctx.world.note_blocked(st.map_name, (int(tile[0]), int(tile[1])))
+            # A one-way MB_IMPASSABLE_* edge blocks leaving the current tile;
+            # the destination tile itself is fine. Do not poison it in the world.
+            if cur_map is None or not cur_map.direction_blocked(cur[0], cur[1], direction):
+                if ctx.world is not None:
+                    ctx.world.note_blocked(st.map_name, (int(tile[0]), int(tile[1])))
             return "blocked", moved, 0, f"blocked walking {direction} to {tile} at ({st.x},{st.y})"
         moved += 1
     return "ok", moved, 0, f"walked {moved} tile(s)"
