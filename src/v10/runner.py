@@ -157,6 +157,13 @@ class EngineV10:
         self._cmd_proposal: Optional[Dict[str, Any]] = None
         self._cmd_stop = threading.Event()
         self._cmd_thread: Optional[threading.Thread] = None
+        # Global stuck watchdog: detects repeated normalized tick signatures over a
+        # rolling window (periodic A-mash loops alternate running/stalled details, so
+        # consecutive-only counters miss them), forces a safe B-out and drops the
+        # stuck order, then lets the model choose a different executable candidate.
+        self._recent_tick_sigs: Deque[Tuple[Any, ...]] = deque(maxlen=32)
+        self._watchdog_cooldown_until = 0
+        self._watchdog_events = 0
         if self.state_dir:
             lp = self.state_dir / "v10_ledger.json"
             if lp.exists():
@@ -491,6 +498,19 @@ class EngineV10:
                                    progress=ok, extra_checkpoint=False)
         if state.ui_screen == "NAMING":
             return self._handle_naming(state)
+        if state.ui_screen == "BUY_MENU":
+            # No shop skill owns the menu (e.g. order dropped mid-purchase):
+            # BUY_MENU has no text box prompt; B backs out to the overworld.
+            st = state
+            for _ in range(6):
+                if st.ui_screen == "OVERWORLD" and not st.field_locked:
+                    break
+                _, st = self.driver.tap_button("B", max_frames=60)
+            ok = st.ui_screen == "OVERWORLD" and not st.field_locked
+            return self._tick_tail(st, "done" if ok else "failed",
+                                   f"left stray buy menu -> {st.ui_screen}", "menu",
+                                   action_key="close:BUY_MENU", progress=ok,
+                                   extra_checkpoint=False)
         if state.ui_screen in _CLOSE_MENU_SCREENS:
             guard = self.guard.check_action(f"close:{state.ui_screen}", state_fp, "menu")
             if not guard.allow:
@@ -747,6 +767,62 @@ class EngineV10:
         return res
 
     def tick(self) -> TickResult:
+        """Public tick: run one engine step under the global stuck watchdog."""
+        res = self._tick_once()
+        try:
+            st = self.ctx.state or self.decoder.read_state()
+            if st.in_battle:
+                return res  # battle loop escape/_unstick_battle owns battle screens
+            task_key = self.active_task.key if self.active_task is not None else ""
+            norm_detail = re.sub(r"\d+", "#", str(res.detail or ""))[:80]
+            norm_key = re.sub(r"\d+", "#", str(res.action_key or ""))
+            sig = (res.status, norm_key, norm_detail, st.map_name, int(st.x), int(st.y),
+                   st.ui_screen, bool(st.field_locked), task_key)
+            self._recent_tick_sigs.append(sig)
+            if self.step_count >= self._watchdog_cooldown_until and self._recent_tick_sigs.count(sig) >= 4:
+                self._watchdog_cooldown_until = self.step_count + 16
+                self._recent_tick_sigs.clear()
+                self._watchdog_events += 1
+                detail = (f"watchdog aborted stuck order x{self._watchdog_events}: "
+                          f"{res.action_key} | {str(res.detail)[:100]}")
+                self.record_outcome({"event": "watchdog_stuck", "task": task_key,
+                                     "detail": detail, "screen": st.ui_screen,
+                                     "map": st.map_name, "action_key": res.action_key})
+                s = st
+                # B-first escape from any menu/dialogue (shop BuyMenu, stale text,
+                # overlays); fall back to A to clear plain dialogue, then stop.
+                for _ in range(8):
+                    if s.ui_screen == "OVERWORLD" and not s.field_locked:
+                        break
+                    _, s = self.driver.tap_button("B", max_frames=60)
+                    s = self.decoder.read_state()
+                if not (s.ui_screen == "OVERWORLD" and not s.field_locked):
+                    for _ in range(4):
+                        _, s = self.driver.tap_button("A", max_frames=45)
+                        s = self.decoder.read_state()
+                        if s.ui_screen == "OVERWORLD" and not s.field_locked:
+                            break
+                self.ctx.state = s
+                if self.active_task is not None:
+                    self._drop_task(detail, fail=True, failure_reason="watchdog_stuck",
+                                    state_fp=self._state_fp(st, self.ledger) if self.ledger else "")
+                if self.state_dir:
+                    try:
+                        (Path(self.state_dir) / "STUCK_ALERT.json").write_text(json.dumps({
+                            "ts": time.time(), "step": self.step_count, "task": task_key,
+                            "detail": detail, "screen": st.ui_screen, "map": st.map_name,
+                            "action_key": res.action_key,
+                        }, indent=1))
+                    except Exception:
+                        pass
+                return TickResult(self.step_count, "stalled", detail,
+                                  task=task_key or None, skill="watchdog",
+                                  action_key="watchdog:recover", stalled=True)
+        except Exception:
+            pass
+        return res
+
+    def _tick_once(self) -> TickResult:
         self.step_count += 1
         self.guard.begin_step()
         state, ledger = self._observe()
@@ -805,7 +881,16 @@ class EngineV10:
             state_fp = self._state_fp(state, ledger)
 
         # 2. Modal overworld screens (evolution, naming, menus, dialogue, prompts).
-        if state.ui_screen != "OVERWORLD" or state.field_locked:
+        # BUY_MENU is owned by the active ShopSkill transaction: when it is the
+        # active skill, let step() drive the buy UI instead of the generic
+        # dialogue A-handler (which treated stale "You don't have enough money."
+        # dialogue as a textbox and mashed A on the shop menu forever).
+        skip_modal_for_shop = (
+            state.ui_screen == "BUY_MENU"
+            and self.active_skill is not None
+            and getattr(self.active_skill, "name", "") == "shop"
+        )
+        if (state.ui_screen != "OVERWORLD" or state.field_locked) and not skip_modal_for_shop:
             if state.ui_screen != "OVERWORLD":
                 settled, st = self._settle_screen(state)
                 if not settled:

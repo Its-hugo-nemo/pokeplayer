@@ -307,7 +307,7 @@ class Planner:
             return Task("heal", (("map", heal_map),))
         if req in ("poke_balls", "balls") or reason == "no_poke_balls":
             mart = self.nearest_mart(state.map_name or ledger.map_name)
-            if mart:
+            if mart and int(ledger.money) >= 200:
                 return Task("restock", (("map", mart), ("purchases", ((4, 10),))))
             return None
         if req in ("level", "under_leveled"):
@@ -362,7 +362,10 @@ class Planner:
             )))
 
         # 3. Restock balls when a catch is next and the bag is empty.
-        if not any(b.qty > 0 for b in state.bag.poke_balls):
+        # Affordability is checked before the order reaches the model: a $196
+        # wallet cannot buy a $200 Poke Ball, so restock is not an executable
+        # candidate until the player has money.
+        if not any(b.qty > 0 for b in state.bag.poke_balls) and int(ledger.money) >= 200:
             mart = self.nearest_mart(state.map_name or ledger.map_name)
             if mart:
                 out.append(Task("restock", (("map", mart), ("purchases", ((4, 10),)))))
