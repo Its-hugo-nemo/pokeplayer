@@ -401,9 +401,9 @@ class NavigateSkill:
         # VERIFY the observed effect: map change / transition, or the player moved
         # off the tile (then re-approach from the observed position).
         before_xy = (st.x, st.y)
-        for btn in ("A", "DOWN", "UP", "LEFT", "RIGHT"):
-            _, st3 = ctx.driver.tap_button(btn, predicate=_changed,
-                                           max_frames=self.WARP_PRESS_SETTLE_FRAMES)
+        m = ctx.world.map(cur_map) if ctx.world is not None else None
+
+        def _check_press(st3: GameStateV2) -> Optional[SkillOutcome]:
             if (st3.map_group, st3.map_num) != before:
                 return self._warp_outcome(ctx, cur_map, warp_xy, st3)
             if self._warp_transitioning(st3):
@@ -417,13 +417,42 @@ class NavigateSkill:
                 # is itself a warp, try to trigger it here instead of handing back
                 # to nav, which would just path back to the dead tile and ping-pong.
                 new_xy = (st3.x, st3.y)
-                m = ctx.world.map(cur_map) if ctx.world is not None else None
                 if _depth > 0 and m is not None and m.warp_at(new_xy[0], new_xy[1]) is not None:
                     ctx.state = st3
                     return self._trigger_warp(ctx, cur_map, new_xy, _depth=_depth - 1)
                 ctx.state = st3
                 return SkillOutcome("running", f"moved off warp tile to ({st3.x},{st3.y}); re-approaching",
                                     f"nav:warpmove:{cur_map}:{warp_xy}", progress=True, state=st3)
+            return None
+
+        for btn in ("A", "DOWN", "UP", "LEFT", "RIGHT"):
+            _, st3 = ctx.driver.tap_button(btn, predicate=_changed,
+                                           max_frames=self.WARP_PRESS_SETTLE_FRAMES)
+            out = _check_press(st3)
+            if out is not None:
+                return out
+
+        # A 5-frame tap on a new facing only TURNS in FRLG; it does not step.  On the
+        # fresh save facing east at PlayersHouse_1F (5,8), the tap loop above turned
+        # through every direction and never reached the real exit warp at (4,8), so
+        # the task reported warp_failed although the game was responsive (held DOWN
+        # from (4,8) warps to PalletTown).  Re-try with a real walking hold, trying
+        # the direction of an adjacent warp tile first.
+        dirs = {"DOWN": (0, 1), "UP": (0, -1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
+        order = list(dirs)
+        if m is not None:
+            adj = [d for d in order if m.warp_at(st.x + dirs[d][0], st.y + dirs[d][1]) is not None]
+            order = adj + [d for d in order if d not in adj]
+        hold = getattr(ctx.driver.config, "walk_hold_frames", 12)
+        rel = getattr(ctx.driver.config, "walk_release_frames", 4)
+        for btn in order:
+            _, st3 = ctx.driver.press_and_wait(
+                [btn], predicate=_changed, hold_frames=hold, release_frames=rel,
+                max_frames=self.WARP_PRESS_SETTLE_FRAMES,
+            )
+            out = _check_press(st3)
+            if out is not None:
+                return out
         return SkillOutcome("failed", f"warp at {warp_xy} did not transition", f"nav:warpfail:{cur_map}:{warp_xy}",
                             reason="warp_failed", required_state="route")
 
