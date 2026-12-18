@@ -49,6 +49,269 @@ class MenuResult:
     state: GameStateV2
 
 
+# FRLG party-menu constants (pret/pokefirered include/constants/party_menu.h).
+PARTY_LAYOUT_SINGLE = 0
+PARTY_LAYOUT_DOUBLE = 1
+PARTY_LAYOUT_MULTI = 2
+PARTY_ACTION_CHOOSE_MON = 0
+PARTY_ACTION_SEND_OUT = 1
+PARTY_SLOT_CONFIRM = 6          # SLOT_CONFIRM = PARTY_SIZE
+PARTY_SLOT_CANCEL = 7           # SLOT_CANCEL = PARTY_SIZE + 1
+_SWITCH_REJECT_PHRASES = (
+    "has no energy", "already in battle", "already selected", "can't battle",
+    "cannot battle", "can't be switched", "can't switch", "prevent switching",
+)
+
+
+class PartyMenuActuator:
+    """Button-level, RAM-verified party-menu cursor executor.
+
+    Never trust a canned button script.  Read the live cursor/screen from RAM,
+    predict what ONE button does, press it, wait for the predicted change,
+    re-read, and re-decide from what is actually observed.  If the predicted
+    change does not happen, recover from the observed state (close the overlay /
+    re-read) instead of pressing blindly again.
+
+    FRLG mechanics (pret/pokefirered src/party_menu.c):
+      * gPartyMenu.slotId (+9) is the 0-based visual cursor.  UP/DOWN step
+        linearly through live party slots, skipping empty ones; UP from slot 0
+        and DOWN from the last slot land on CANCEL (7; CONFIRM is 6).  This
+        linear order is valid for BOTH the single (field) and double (battle)
+        layouts, so every move here uses UP/DOWN only.
+      * In the double (battle) layout LEFT/RIGHT only jump columns
+        (UpdatePartySelectionDoubleLayout); they are never needed.
+      * A on a party mon opens the "Do what with this PKMN?" selection window.
+        Its cursor starts at option 0 = SHIFT (optional switch, action
+        CHOOSE_MON=0) or SEND OUT (forced switch, action SEND_OUT=1); both call
+        CursorCB_SendMon -> TrySwitchInPokemon.  B picks the last option (CANCEL)
+        and only closes the window.
+      * B on the mon list itself is ignored for SEND_OUT (forced) and cancels
+        for CHOOSE_MON (optional).
+      * TrySwitchInPokemon rejects hp==0 ("has no energy"), the already deployed
+        mon ("already in battle"), eggs, etc., prints a message and returns to
+        the mon list (still PARTY_MENU).
+    """
+
+    OVERLAY_TEXT = "do what with this"
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    # ---- live-state helpers ------------------------------------------------
+    def _read(self) -> GameStateV2:
+        return self.driver.decoder.read_state()
+
+    @classmethod
+    def overlay_open(cls, st: GameStateV2) -> bool:
+        return cls.OVERLAY_TEXT in str(getattr(st, "dialogue", "") or "").lower()
+
+    @staticmethod
+    def is_forced_menu(st: GameStateV2) -> bool:
+        """The game's own forced-vs-optional truth for an open party menu."""
+        try:
+            return int(getattr(st, "party_menu_action", PARTY_ACTION_CHOOSE_MON) or 0) == PARTY_ACTION_SEND_OUT
+        except Exception:
+            return False
+
+    @staticmethod
+    def _slot(st: GameStateV2) -> int:
+        try:
+            return int(getattr(st, "party_menu_slot", 0))
+        except Exception:
+            return 0
+
+    def _advance(self, frames: int = 1) -> None:
+        adv = getattr(self.driver, "_advance_one_frame", None)
+        if callable(adv):
+            for _ in range(max(1, frames)):
+                adv()
+
+    def _poll(self, predicate: Callable[[GameStateV2], bool], max_frames: int = 90,
+              poll_every: int = 1) -> Tuple[bool, GameStateV2]:
+        st = self._read()
+        elapsed = 0
+        step = max(1, poll_every)
+        while elapsed < max_frames:
+            if predicate(st):
+                return True, st
+            self._advance(step)
+            elapsed += step
+            st = self._read()
+        return bool(predicate(st)), st
+
+    # ---- actions ------------------------------------------------------------
+    def dismiss_overlay(self, max_attempts: int = 2) -> GameStateV2:
+        """Close an open 'Do what with this PKMN?' window with B (selects CANCEL)."""
+        st = self._read()
+        for _ in range(max_attempts):
+            if not self.overlay_open(st):
+                return st
+            _, st = self.driver.tap_button(
+                "B",
+                predicate=lambda s: (not self.overlay_open(s)) or s.ui_screen != "PARTY_MENU",
+                max_frames=75,
+            )
+        return st
+
+    def navigate(self, target_slot: int, max_moves: int = 24) -> MenuResult:
+        """Steer gPartyMenu.slotId to target_slot (1-based), verifying every press."""
+        target_idx = int(target_slot) - 1
+        st = self._read()
+        if st.ui_screen != "PARTY_MENU":
+            return MenuResult(False, "FAILED", f"Expected PARTY_MENU, got {st.ui_screen}.", st)
+        if target_idx < 0:
+            return MenuResult(False, "FAILED", f"Invalid party slot {target_slot}.", st)
+        blocked = 0
+        trace: List[str] = []
+        for _ in range(max_moves):
+            st = self._read()
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(False, "ABORTED", f"Left PARTY_MENU while navigating ({st.ui_screen}).", st)
+            if self.overlay_open(st):
+                trace.append("overlay->B")
+                st = self.dismiss_overlay()
+                if st.ui_screen != "PARTY_MENU":
+                    return MenuResult(False, "ABORTED", f"Left PARTY_MENU while closing overlay ({st.ui_screen}).", st)
+                continue
+            cur = self._slot(st)
+            if cur == target_idx:
+                ok, st2 = self._poll(
+                    lambda s: s.ui_screen == "PARTY_MENU" and self._slot(s) == target_idx,
+                    max_frames=6, poll_every=2,
+                )
+                if st2.ui_screen == "PARTY_MENU" and self._slot(st2) == target_idx:
+                    return MenuResult(True, "OK", f"Cursor on slot {target_slot} (verified).", st2)
+                continue
+            btn = "DOWN" if (cur < 0 or cur >= PARTY_SLOT_CONFIRM or cur < target_idx) else "UP"
+            prev = cur
+            _, st2 = self.driver.tap_button(
+                btn,
+                predicate=lambda s, p=prev: self._slot(s) != p or s.ui_screen != "PARTY_MENU",
+                max_frames=45,
+            )
+            if st2.ui_screen != "PARTY_MENU":
+                return MenuResult(False, "ABORTED", f"Left PARTY_MENU while navigating ({st2.ui_screen}).", st2)
+            new = self._slot(st2)
+            if new == prev:
+                blocked += 1
+                st3 = self._read()
+                if self.overlay_open(st3):
+                    st3 = self.dismiss_overlay()
+                    blocked = 0
+                    continue
+                if blocked >= 2:
+                    return MenuResult(
+                        False, "TIMEOUT",
+                        f"Cursor stuck at {prev} moving to slot {target_slot} "
+                        f"({trace[-3:]} ui={st3.ui_screen} dlg={str(st3.dialogue)[:24]!r}).", st3,
+                    )
+                self._advance(4)
+            else:
+                blocked = 0
+        st = self._read()
+        return MenuResult(False, "TIMEOUT", f"Failed to reach party slot {target_slot} (at {self._slot(st) + 1}).", st)
+
+    def confirm_send_out(self, target_slot: int, attempts: int = 3) -> MenuResult:
+        """Select the hovered mon and confirm SHIFT / SEND OUT with verified presses.
+
+        Handles the selection window (option 0), a SUMMARY screen opened by a
+        misplaced window cursor (backs out, retries), a swallowed A (retries once
+        per attempt) and TrySwitchInPokemon's own reject messages (status
+        ``REJECTED`` + the game text).  Success = the screen left PARTY_MENU.
+        """
+        target_idx = int(target_slot) - 1
+        trace: List[str] = []
+        for attempt in range(attempts):
+            st = self._read()
+            if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
+                self.driver.tap_button("B", max_frames=75)
+                self._poll(lambda s: s.ui_screen == "PARTY_MENU", max_frames=90, poll_every=2)
+                continue
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(True, "OK", f"Left PARTY_MENU ({st.ui_screen}); switch accepted.", st)
+            if self.overlay_open(st):
+                st = self.dismiss_overlay()
+                if st.ui_screen != "PARTY_MENU":
+                    return MenuResult(True, "OK", f"Left PARTY_MENU ({st.ui_screen}); switch accepted.", st)
+            if self._slot(st) != target_idx:
+                nav = self.navigate(target_slot)
+                if not nav.ok:
+                    return nav
+                st = nav.state
+            # A on the hovered mon opens the "Do what with this PKMN?" window.
+            _, st = self.driver.tap_button(
+                "A",
+                predicate=lambda s: self.overlay_open(s) or s.ui_screen != "PARTY_MENU",
+                max_frames=60,
+            )
+            if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
+                trace.append("summary")
+                self.driver.tap_button("B", max_frames=75)
+                self._poll(lambda s: s.ui_screen == "PARTY_MENU", max_frames=90, poll_every=2)
+                continue
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(True, "OK", f"Left PARTY_MENU ({st.ui_screen}); switch accepted.", st)
+            if not self.overlay_open(st):
+                # Wait briefly for the window to paint; if it never appears the A was
+                # swallowed, so press A exactly once more.
+                _, st = self._poll(lambda s: self.overlay_open(s) or s.ui_screen != "PARTY_MENU",
+                                   max_frames=36, poll_every=2)
+                if st.ui_screen != "PARTY_MENU":
+                    return MenuResult(True, "OK", f"Left PARTY_MENU ({st.ui_screen}); switch accepted.", st)
+                if not self.overlay_open(st):
+                    trace.append(f"re-A{attempt}")
+                    _, st = self.driver.tap_button(
+                        "A",
+                        predicate=lambda s: self.overlay_open(s) or s.ui_screen != "PARTY_MENU",
+                        max_frames=60,
+                    )
+                    if st.ui_screen != "PARTY_MENU":
+                        return MenuResult(True, "OK", f"Left PARTY_MENU ({st.ui_screen}); switch accepted.", st)
+                    if not self.overlay_open(st):
+                        trace.append(f"nooverlay{attempt}")
+                        continue
+            # Window is open: confirm option 0 (SHIFT optional / SEND OUT forced ->
+            # both CursorCB_SendMon).  Its message prints / input may drop A for a
+            # few frames, so re-read and press A again while the window is STILL
+            # open — never close the window with B here (B picks CANCEL).
+            for _press in range(3):
+                self._advance(4)
+                st = self._read()
+                if st.ui_screen != "PARTY_MENU" or not self.overlay_open(st):
+                    break
+                _, st = self.driver.tap_button(
+                    "A",
+                    predicate=lambda s: (not self.overlay_open(s)) or s.ui_screen != "PARTY_MENU",
+                    max_frames=45,
+                )
+                if st.ui_screen != "PARTY_MENU" or not self.overlay_open(st):
+                    break
+            if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
+                # A misplaced selection-window cursor (or a stray D-pad press while
+                # the window was open) picked SUMMARY instead of SEND OUT.  Back out,
+                # let the party list re-open, and retry the whole confirm.
+                trace.append("summary_after_confirm")
+                self.driver.tap_button("B", max_frames=75)
+                self._poll(lambda s: s.ui_screen == "PARTY_MENU", max_frames=90, poll_every=2)
+                continue
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(True, "OK", f"Switch to slot {target_slot} requested (left PARTY_MENU -> {st.ui_screen}).", st)
+            if self.overlay_open(st):
+                trace.append(f"overlay_stuck{attempt}")
+                continue
+            # Still in the menu: either a reject message is printing or the menu re-opened.
+            _, st = self._poll(lambda s: s.ui_screen != "PARTY_MENU" or bool(str(s.dialogue or "").strip()),
+                               max_frames=30, poll_every=2)
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(True, "OK", f"Switch to slot {target_slot} requested (left PARTY_MENU -> {st.ui_screen}).", st)
+            low = str(st.dialogue or "").lower()
+            if any(p in low for p in _SWITCH_REJECT_PHRASES):
+                return MenuResult(False, "REJECTED", f"Game rejected the switch: {str(st.dialogue)[:90]}", st)
+            trace.append(f"still_menu{attempt}")
+        st = self._read()
+        return MenuResult(False, "FAILED", f"Could not confirm switch to slot {target_slot} ({' | '.join(trace)}).", st)
+
+
 def _unwind_to_overworld(driver: FrameDriver, max_taps: int = 8) -> GameStateV2:
     """Safely unwind menus back to unlocked OVERWORLD — NEVER presses B during EVOLUTION."""
     st = driver.decoder.read_state()
@@ -71,49 +334,12 @@ class PartyMenuFSM:
         return "do what with this" in str(getattr(st, "dialogue", "") or "").lower()
 
     def navigate_to_slot(self, target_slot: int, max_steps: int = 16) -> MenuResult:
-        """Steer gPartyMenu.slotId (0-based) cleanly to target_slot (1-based)."""
-        target_idx = target_slot - 1
-        st = self.driver.decoder.read_state()
-        if st.ui_screen != "PARTY_MENU":
-            return MenuResult(False, "FAILED", f"Expected PARTY_MENU, got {st.ui_screen}.", st)
+        """Steer gPartyMenu.slotId (0-based) cleanly to target_slot (1-based).
 
-        no_move = 0
-        for _ in range(max_steps):
-            # V15: FRLG's "Do what with this PKMN?" context menu overlays PARTY_MENU and also
-            # decodes as PARTY_MENU. DOWN there moves the context cursor, not party slotId, so
-            # blind navigation looped 12x and reported "Failed to reach slot N (at 1)". Close
-            # the overlay first (B returns to the party list, not out of the menu).
-            if self._party_context_menu_open(st):
-                _, st = self.driver.tap_button(
-                    "B",
-                    predicate=lambda s: s.ui_screen != "PARTY_MENU" or "do what with this" not in str(getattr(s, "dialogue", "") or "").lower(),
-                    max_frames=24,
-                )
-                if st.ui_screen != "PARTY_MENU":
-                    return MenuResult(False, "ABORTED", f"Left PARTY_MENU while closing context menu ({st.ui_screen}).", st)
-                continue
-            cur = st.party_menu_slot
-            if cur == target_idx:
-                return MenuResult(True, "OK", f"Cursor on slot {target_slot}.", st)
-            # In Gen 3 Party Menu, DOWN/UP wraps through CANCEL (6 or 7). Move toward target_idx.
-            btn = "DOWN" if (cur < target_idx or cur >= 6) else "UP"
-            _, st = self.driver.tap_button(btn, predicate=lambda s, prev=cur: s.party_menu_slot != prev, max_frames=30)
-            if st.ui_screen != "PARTY_MENU":
-                return MenuResult(False, "ABORTED", f"Left PARTY_MENU unexpectedly ({st.ui_screen}).", st)
-            if st.party_menu_slot == cur:
-                no_move += 1
-                if no_move >= 2:
-                    # The first key can be dropped during the menu-open transition; if two
-                    # taps did nothing, an undecoded context overlay may be open. B closes the
-                    # overlay (or, if none is open, backs out so the caller can retry cleanly).
-                    _, st2 = self.driver.tap_button("B", max_frames=20)
-                    if st2.ui_screen != "PARTY_MENU":
-                        return MenuResult(False, "ABORTED", f"Party menu closed while navigating ({st2.ui_screen}).", st2)
-                    st = st2
-                    no_move = 0
-            else:
-                no_move = 0
-        return MenuResult(False, "TIMEOUT", f"Failed to reach party slot {target_slot} (at {st.party_menu_slot + 1}).", st)
+        Delegates to PartyMenuActuator: every D-pad press is verified against the
+        decoded cursor and re-planned from the observed slot (no blind UP/DOWN runs).
+        """
+        return PartyMenuActuator(self.driver).navigate(target_slot, max_moves=max(24, max_steps))
 
     def _start_menu_pokemon_row(self, state: GameStateV2) -> int:
         """Exact FRLG Start Menu row index for POKEMON (accounting for Pokedex & Safari RETIRE)."""
@@ -896,29 +1122,47 @@ class BattleInputFSM:
         """
         return [p.slot for p in st.party]
 
+    def _resolve_switch_target(self, st: GameStateV2, target_party_slot: int,
+                               expected_mon: Optional[OwnPokemon] = None) -> Optional[OwnPokemon]:
+        """Find the intended party mon in the live list.
+
+        Identity = PID when non-zero; otherwise the species/level/hp/nickname
+        tuple.  When several party members share that identity (same species,
+        same stats, or fixtures with pid 0) prefer the slot the caller named,
+        never blindly the first match.
+        """
+        tgt: Optional[OwnPokemon] = None
+        if expected_mon is not None:
+            if int(getattr(expected_mon, "pid", 0) or 0):
+                matches = [p for p in st.party if p.pid == expected_mon.pid]
+            else:
+                matches = [
+                    p for p in st.party
+                    if p.species_id == expected_mon.species_id
+                    and p.level == expected_mon.level
+                    and p.hp == expected_mon.hp
+                    and p.nickname == expected_mon.nickname
+                ]
+            if matches:
+                tgt = next((p for p in matches if p.slot == expected_mon.slot), matches[0])
+        if tgt is None and 1 <= target_party_slot <= len(st.party):
+            tgt = st.party[target_party_slot - 1]
+        return tgt
+
     def execute_switch(self, target_party_slot: int, expected_mon: Optional[OwnPokemon] = None) -> MenuResult:
-        """Switch to a bench Pokemon: verified open -> verified cursor -> verified confirm -> verified exit."""
+        """Switch/send out a bench Pokemon through the verified cursor actuator.
+
+        Open the menu if needed -> verify the target against the fresh party list
+        -> PartyMenuActuator.navigate (verified cursor) -> confirm_send_out (verified
+        selection window/confirm; TrySwitchInPokemon reject messages are surfaced
+        as status REJECTED).  Forced menus are recognised from gPartyMenu.action
+        (SEND_OUT), never inferred from a possibly stale HP/slot decode.
+        """
         st = self.driver.decoder.read_state()
         if not st.in_battle:
             return MenuResult(False, "FAILED", "Not in battle.", st)
 
-        # Resolve the target against the live (in-battle reordered) party list.
-        tgt: Optional[OwnPokemon] = None
-        if expected_mon is not None:
-            tgt = next((p for p in st.party if p.pid == expected_mon.pid), None)
-            if tgt is None:
-                tgt = next(
-                    (
-                        p for p in st.party
-                        if p.species_id == expected_mon.species_id
-                        and p.level == expected_mon.level
-                        and p.hp == expected_mon.hp
-                        and p.nickname == expected_mon.nickname
-                    ),
-                    None,
-                )
-        if tgt is None and 1 <= target_party_slot <= len(st.party):
-            tgt = st.party[target_party_slot - 1]
+        tgt = self._resolve_switch_target(st, target_party_slot, expected_mon)
         if tgt is None:
             return MenuResult(False, "FAILED", f"Target party slot {target_party_slot} not found.", st)
         if tgt.is_egg or tgt.hp <= 0:
@@ -930,86 +1174,42 @@ class BattleInputFSM:
                 active_fainted = int(st.battle.own_battlers[0].hp) <= 0
             except Exception:
                 active_fainted = False
-        if tgt.slot in active_slots and not active_fainted:
+        forced_menu = (st.ui_screen == "PARTY_MENU" and PartyMenuActuator.is_forced_menu(st))
+        if tgt.slot in active_slots and not (active_fainted or forced_menu):
             return MenuResult(False, "FAILED", f"Target slot {tgt.slot} ({tgt.species}) is already active.", st)
 
-        # V15: before opening/navigating, close an already-open "Do what with this PKMN?"
-        # context overlay (it decodes as PARTY_MENU and blocks slot cursor movement).
-        if st.ui_screen == "PARTY_MENU" and self.party_fsm._party_context_menu_open(st):
-            _, st = self.driver.tap_button(
-                "B",
-                predicate=lambda s: s.ui_screen != "PARTY_MENU" or "do what with this" not in str(getattr(s, "dialogue", "") or "").lower(),
-                max_frames=24,
-            )
+        actuator = PartyMenuActuator(self.driver)
         if st.ui_screen == "PARTY_MENU":
-            opened_ok = True
+            if actuator.overlay_open(st):
+                st = actuator.dismiss_overlay()
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(False, "FAILED", f"Left PARTY_MENU before navigating ({st.ui_screen}).", st)
         else:
             opened = self._open_party_menu()
             if not opened.ok:
                 return opened
             st = opened.state
-            opened_ok = bool(opened.ok)
-        if not opened_ok:
-            return MenuResult(False, "FAILED", f"Could not open PARTY_MENU (now {st.ui_screen}).", st)
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(False, "FAILED", f"Could not open PARTY_MENU (now {st.ui_screen}).", st)
 
+        # Fresh resolve on the open menu: gPlayerParty is reordered by switches.
+        tgt2 = self._resolve_switch_target(st, target_party_slot, tgt)
+        if tgt2 is None:
+            return MenuResult(False, "FAILED", f"Target slot {target_party_slot} not found in open menu.", st)
         order = self._battle_display_order(st)
         try:
-            visual_slot = order.index(tgt.slot) + 1
+            visual_slot = order.index(tgt2.slot) + 1
         except ValueError:
-            visual_slot = tgt.slot
-        nav = self.party_fsm.navigate_to_slot(visual_slot)
+            visual_slot = tgt2.slot
+        nav = actuator.navigate(visual_slot)
         if not nav.ok:
-            # Close a lingering context overlay so the next attempt starts cleanly; in a
-            # forced-switch menu B only closes the overlay and cannot cancel the menu.
-            if nav.state.ui_screen == "PARTY_MENU" and self.party_fsm._party_context_menu_open(nav.state):
-                _, st_closed = self.driver.tap_button("B", max_frames=20)
-                nav = MenuResult(False, nav.status, nav.detail, st_closed)
-            else:
-                st = unwind_to_battle_action(self.driver)
-                return MenuResult(False, nav.status, nav.detail, st)
-            return MenuResult(False, nav.status, nav.detail, nav.state)
-        st = nav.state
-
-        # Select the Pokemon. V15: FRLG opens the "Do what with this PKMN?" SHIFT/SEND OUT
-        # submenu with a short open animation; pressing the confirm A too early dropped it
-        # and left the overlay open ("Could not confirm switch...", next attempt stuck at 1).
-        _, st = self.driver.tap_button("A", max_frames=30)
-        _trace = [f"nav={nav.detail[:30]} slot={st.party_menu_slot} type={st.party_menu_type} dlg={str(st.dialogue)[:24]!r}"]
-        for _attempt in range(3):
-            st = self.driver.decoder.read_state()
-            if st.ui_screen != "PARTY_MENU":
-                _trace.append(f"iter{_attempt}:left={st.ui_screen}")
-                break
-            # Let the context menu finish opening before sending the confirm A.
-            for _ in range(24):
-                self.driver._advance_one_frame()
-            st = self.driver.decoder.read_state()
-            if st.ui_screen != "PARTY_MENU":
-                _trace.append(f"iter{_attempt}:left_wait={st.ui_screen}")
-                break
-            _, st = self.driver.tap_button("A", max_frames=24)
-            _trace.append(
-                f"iter{_attempt}:afterA ui={st.ui_screen} slot={st.party_menu_slot} "
-                f"type={st.party_menu_type} dlg={str(st.dialogue)[:20]!r}"
-            )
-            # A battle Summary screen opened by mistake (cursor on SUMMARY): back out cleanly.
-            if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
-                _, st = self.driver.tap_button("B", max_frames=30)
-                _trace.append(f"iter{_attempt}:backed_ui={st.ui_screen}")
-                if st.ui_screen != "PARTY_MENU":
-                    break
-            st = self._settle_screen(
-                ("BATTLE_TEXT", "BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "OVERWORLD", "PARTY_MENU"),
-                max_frames=90,
-            )
-            if st.ui_screen != "PARTY_MENU":
-                break
-        if st.ui_screen == "PARTY_MENU":
-            # Close any residual submenu overlay so the next action is not stuck on it.
-            if self.party_fsm._party_context_menu_open(st):
-                _, st = self.driver.tap_button("B", max_frames=20)
-            return MenuResult(False, "FAILED", f"Could not confirm switch to slot {tgt.slot} ({tgt.species}). [{' | '.join(_trace)}]"[:300], st)
-        return MenuResult(True, "OK", f"Switch to slot {tgt.slot} ({tgt.species}) requested.", st)
+            return nav
+        res = actuator.confirm_send_out(visual_slot)
+        if res.ok:
+            return MenuResult(True, "OK",
+                              f"Switch to slot {tgt2.slot} ({tgt2.species}) requested. {res.detail}"[:300],
+                              res.state)
+        return MenuResult(False, res.status, res.detail, res.state)
 
     def execute_move(self, slot: int, target_index: int = 0) -> MenuResult:
         """Select the move. Can start from BATTLE_ACTION OR directly from BATTLE_MOVE/BATTLE_TARGET."""

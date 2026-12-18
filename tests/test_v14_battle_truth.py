@@ -164,11 +164,31 @@ class TestBattleTruthV14(unittest.TestCase):
         current = {"st": st}
 
         class _FakeDriver:
+            """Models the FRLG battle party menu: cursor moves on DOWN, A opens the
+            'Do what with this PKMN?' window, A on the window confirms (leaves menu)."""
             decoder = SimpleNamespace(read_state=lambda: current["st"])
 
-            def tap_button(self, button, max_frames=24):
-                current["st"] = after
-                return True, after
+            def __init__(self):
+                self.overlay = False
+
+            def tap_button(self, button, predicate=None, max_frames=24):
+                cur = current["st"]
+                if self.overlay:
+                    if button == "A":
+                        self.overlay = False
+                        current["st"] = after
+                    elif button == "B":
+                        self.overlay = False
+                        current["st"] = replace(cur, dialogue="")
+                elif button == "DOWN":
+                    current["st"] = replace(cur, party_menu_slot=cur.party_menu_slot + 1)
+                elif button == "UP":
+                    current["st"] = replace(cur, party_menu_slot=max(0, cur.party_menu_slot - 1))
+                elif button == "A":
+                    self.overlay = True
+                    current["st"] = replace(cur, dialogue="Do what with this PKMN?")
+                res = current["st"]
+                return True, res
 
             def _advance_one_frame(self):
                 return None

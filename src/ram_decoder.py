@@ -490,8 +490,15 @@ class FairPlayRAMDecoder:
         battle_ctrl_fn = struct.unpack("<I", b1[21])[0] & ~1
         action_cursor = b1[22][0]
         move_cursor = b1[23][0]
-        party_menu_type = b1[24][8]
+        # FRLG struct PartyMenu: exitCallback +0 (4), task +4 (4), bitfield
+        # menuType:4/layout:2/chooseMonsBattleType:2 at +8, s8 slotId +9,
+        # s8 slotId2 +10, u8 action +11 (PARTY_ACTION_*).
+        pm_byte = b1[24][8]
+        party_menu_type = pm_byte & 0x0F
+        party_menu_layout = (pm_byte >> 4) & 0x03
         party_menu_slot = struct.unpack_from("<b", b1[24], 9)[0]
+        party_menu_slot2 = struct.unpack_from("<b", b1[24], 10)[0]
+        party_menu_action = b1[24][11]
         ps_ptr = struct.unpack("<I", b1[25])[0]
         start_menu_cursor = b1[26][0]
         start_menu_count = b1[26][1]
@@ -1045,6 +1052,9 @@ class FairPlayRAMDecoder:
             start_menu_count=start_menu_count,
             party_menu_slot=party_menu_slot,
             party_menu_type=party_menu_type,
+            party_menu_layout=party_menu_layout,
+            party_menu_action=party_menu_action,
+            party_menu_slot2=party_menu_slot2,
             shop_items=shop_items,
             naming_screen_type=naming_screen_type,
             in_party_reorder_view=in_party_reorder_view,

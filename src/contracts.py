@@ -321,6 +321,12 @@ class GameStateV2:
     start_menu_count: int = 0
     party_menu_slot: int = 0
     party_menu_type: int = 0
+    # FRLG gPartyMenu decoded fields (pret/pokefirered include/party_menu.h):
+    # layout 0=single (field), 1=double (battle), 2=multi; action 0=CHOOSE_MON
+    # (optional switch), 1=SEND_OUT (forced replacement after faint).
+    party_menu_layout: int = 0
+    party_menu_action: int = 0
+    party_menu_slot2: int = -1
     shop_items: List[Tuple[int, str]] = field(default_factory=list)
     naming_screen_type: str = "NONE"
     in_party_reorder_view: bool = False

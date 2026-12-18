@@ -388,7 +388,13 @@ class NavigateSkill:
             ctx.state = st2
             return SkillOutcome("running", f"warp transition on {cur_map} ({st2.ui_screen})",
                                 f"nav:warpsettle:{cur_map}:{warp_xy}", progress=True, state=st2)
-        for btn in ("A", "UP"):
+        # Standing on a warp tile that did not fire: the trigger is often the
+        # direction the stairs/door is walked (e.g. PalletTown_PlayersHouse_2F stairs
+        # at (10,2) only warp on DOWN; A and UP do nothing).  Try each button and
+        # VERIFY the observed effect: map change / transition, or the player moved
+        # off the tile (then re-approach from the observed position).
+        before_xy = (st.x, st.y)
+        for btn in ("A", "DOWN", "UP", "LEFT", "RIGHT"):
             _, st3 = ctx.driver.tap_button(btn, predicate=_changed,
                                            max_frames=self.WARP_PRESS_SETTLE_FRAMES)
             if (st3.map_group, st3.map_num) != before:
@@ -397,6 +403,10 @@ class NavigateSkill:
                 ctx.state = st3
                 return SkillOutcome("running", f"warp transition on {cur_map} ({st3.ui_screen})",
                                     f"nav:warpsettle:{cur_map}:{warp_xy}", progress=True, state=st3)
+            if (st3.x, st3.y) != before_xy:
+                ctx.state = st3
+                return SkillOutcome("running", f"moved off warp tile to ({st3.x},{st3.y}); re-approaching",
+                                    f"nav:warpmove:{cur_map}:{warp_xy}", progress=True, state=st3)
         return SkillOutcome("failed", f"warp at {warp_xy} did not transition", f"nav:warpfail:{cur_map}:{warp_xy}",
                             reason="warp_failed", required_state="route")
 
@@ -411,6 +421,7 @@ class BattleSkill:
         self.catch_species_id = catch_species_id
         self.allow_run = allow_run
         self.switches = 0
+        self.switch_rejects: Set[int] = set()
         self.heal_fail = 0
         self.turns = 0
         self._last_heal_hp: Optional[int] = None
@@ -469,6 +480,7 @@ class BattleSkill:
             heal_item_blocked=self.heal_fail > 0,
             allow_run=self.allow_run or intent in ("flee",),
             enemy_shiny=enemy_shiny,
+            excluded_slots=self.switch_rejects,
         )
         tool = action.get("tool", "")
         ok, detail = self._execute(ctx, st, action)
@@ -531,20 +543,38 @@ class BattleSkill:
                 slot = int(action["slot"])
                 expected = st.party[slot - 1] if 1 <= slot <= len(st.party) else None
                 res = bf.execute_switch(slot, expected_mon=expected)
+                if getattr(res, "status", "") == "REJECTED":
+                    # Remember the game's own refusal so the policy picks another slot
+                    # instead of re-selecting this one for the rest of the battle.
+                    self.switch_rejects.add(slot)
+                    return False, str(res.detail)
             elif tool == "battle_run":
                 res = bf.execute_run()
             elif tool == "cancel_switch":
-                # A forced-switch menu ignores B: decide from RAM (battler HP) BEFORE any
-                # B press. Optional menus cancel with B; the predicate must require leaving
-                # PARTY_MENU (it previously accepted PARTY_MENU itself and returned early).
-                if self._active_fainted(st):
+                # A forced-switch menu ignores B: decide from the game's own party-menu
+                # action byte (SEND_OUT) or battler HP BEFORE any B press. Optional menus
+                # cancel with B; the predicate must require leaving PARTY_MENU.
+                from ..menu_fsms import PartyMenuActuator
+                forced_menu = PartyMenuActuator.is_forced_menu(st)
+                if self._active_fainted(st) or forced_menu:
                     # The fainted active mon has hp 0, so hp>0 already excludes it; do not
                     # exclude active_own_slots (stale right after the game's faint swap).
-                    cands = [p for p in st.party if p.hp > 0 and not getattr(p, "is_egg", False)]
+                    cands = [p for p in st.party
+                             if p.hp > 0 and not getattr(p, "is_egg", False)
+                             and int(p.slot) not in self.switch_rejects]
                     if cands:
                         tgt = max(cands, key=lambda p: (p.level, p.hp, -p.slot))
                         res = bf.execute_switch(tgt.slot, expected_mon=tgt)
                         ctx.state = res.state
+                        if getattr(res, "status", "") == "REJECTED":
+                            self.switch_rejects.add(int(tgt.slot))
+                            rest = [c for c in cands if int(c.slot) != int(tgt.slot)]
+                            if rest:
+                                tgt2 = max(rest, key=lambda p: (p.level, p.hp, -p.slot))
+                                res = bf.execute_switch(tgt2.slot, expected_mon=tgt2)
+                                ctx.state = res.state
+                                return res.ok, f"forced switch to slot {tgt2.slot} ({tgt2.species})"
+                            return False, str(res.detail)
                         return res.ok, f"forced switch to slot {tgt.slot} ({tgt.species})"
                     ctx.state = st
                     return False, "forced switch with no healthy bench mon (battle end)"

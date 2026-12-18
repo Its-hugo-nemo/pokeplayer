@@ -79,7 +79,9 @@ def test_trigger_warp_fails_typed_route_after_presses():
     assert out.status == "failed"
     assert out.reason == "warp_failed"
     assert out.required_state == "route"
-    assert driver.taps == ["A", "UP"]
+    # Closed-loop warp trigger tries A and all four directions before giving
+    # up (FRLG stairs only warp on the staircase direction, e.g. DOWN).
+    assert driver.taps == ["A", "DOWN", "UP", "LEFT", "RIGHT"]
 
 
 def test_planner_route_failure_has_no_prerequisite_task():
@@ -120,3 +122,46 @@ def test_runner_keys_route_failure_budget_on_map_not_tile(monkeypatch):
     assert second is not None
     assert second.condition_fp == "map:Route4"
     assert second.count == first.count + 1, "same-map route failure must accumulate, not reset on movement"
+
+
+def test_trigger_warp_walks_stairs_on_the_staircase_direction():
+    """FRLG stairs warp on the staircase direction (e.g. DOWN), not A/UP.
+
+    Live fresh-start probe: PalletTown_PlayersHouse_2F stairs at (10,3)... (10,2)
+    stand-on the tile with A + UP do nothing; DOWN changes map to 1F.  The
+    closed-loop trigger must try each direction and accept the one that works.
+    """
+    from copy import copy
+    from types import SimpleNamespace
+
+    arrive = make_state(map_name="PalletTown_PlayersHouse_2F", x=10, y=2)
+    dest = copy(arrive)
+    dest.map_name = "PalletTown_PlayersHouse_1F"
+    dest.map_num = arrive.map_num + 1
+    dest.x, dest.y = 10, 2
+
+    class _StairDriver:
+        def __init__(self):
+            self.st = arrive
+            self.taps = []
+            self.decoder = SimpleNamespace(read_state=lambda: self.st)
+
+        def wait_until(self, predicate, max_frames=90, poll_every_frames=1):
+            return bool(predicate(self.st)), self.st
+
+        def tap_button(self, btn, predicate=None, max_frames=90):
+            self.taps.append(btn)
+            if btn == "DOWN":
+                self.st = dest
+            return (bool(predicate(self.st)) if predicate else True), self.st
+
+        def _advance_one_frame(self):
+            return None
+
+    drv = _StairDriver()
+    ctx = SkillContext(driver=drv, world=WORLD)
+    ctx.state = arrive
+    out = NavigateSkill("PalletTown_PlayersHouse_1F")._trigger_warp(ctx, "PalletTown_PlayersHouse_2F", (10, 2))
+    assert out.status != "failed", out.detail
+    assert "warped to PalletTown_PlayersHouse_1F" in out.detail
+    assert drv.taps == ["A", "DOWN"]

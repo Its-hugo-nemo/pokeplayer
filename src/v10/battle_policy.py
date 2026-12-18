@@ -7,7 +7,7 @@ later only for low-confidence turns.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..contracts import GameStateV2
 from .ledger import is_shiny
@@ -64,11 +64,27 @@ def _active_fainted(state: GameStateV2) -> bool:
     return active is None or int(getattr(active, "hp", 0) or 0) <= 0
 
 
-def _bench_candidates(state: GameStateV2) -> List[Any]:
+def _forced_switch_menu(state: GameStateV2) -> bool:
+    """The game's own forced-vs-optional truth for an open party menu.
+
+    FRLG opens the party menu for a faint/Baton Pass replacement with
+    PARTY_ACTION_SEND_OUT (1); the player-initiated switch uses CHOOSE_MON (0).
+    That byte is authoritative: B is ignored on SEND_OUT and cancels on
+    CHOOSE_MON (pret/pokefirered src/party_menu.c HandleChooseMonCancel).
+    """
+    try:
+        return int(getattr(state, "party_menu_action", 0) or 0) == 1
+    except Exception:
+        return False
+
+
+def _bench_candidates(state: GameStateV2, excluded_slots: Optional[Set[int]] = None) -> List[Any]:
     active = _active_slot(state)
-    forced = _active_fainted(state)
+    forced = _active_fainted(state) or (state.ui_screen == "PARTY_MENU" and _forced_switch_menu(state))
+    ex = excluded_slots or set()
     return [p for p in state.party
-            if p.hp > 0 and not getattr(p, "is_egg", False) and (forced or p.slot != active)]
+            if p.hp > 0 and not getattr(p, "is_egg", False)
+            and int(p.slot) not in ex and (forced or p.slot != active)]
 
 
 def _heal_item(state: GameStateV2) -> Optional[int]:
@@ -134,8 +150,9 @@ def _best_damaging(advisory: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return best
 
 
-def _best_bench_switch(state: GameStateV2, advisory: Dict[str, Any]) -> Optional[Any]:
-    bench = {p.slot: p for p in _bench_candidates(state)}
+def _best_bench_switch(state: GameStateV2, advisory: Dict[str, Any],
+                       excluded_slots: Optional[Set[int]] = None) -> Optional[Any]:
+    bench = {p.slot: p for p in _bench_candidates(state, excluded_slots)}
     if not bench:
         return None
     scores: Dict[int, float] = {s: 0.0 for s in bench}
@@ -178,8 +195,14 @@ def choose_battle_action(
     heal_item_blocked: bool = False,
     allow_run: bool = True,
     enemy_shiny: bool = False,
+    excluded_slots: Optional[Set[int]] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    """Return (executor action, reason).  Deterministic for identical inputs."""
+    """Return (executor action, reason).  Deterministic for identical inputs.
+
+    ``excluded_slots`` holds party slots already rejected by the game (they may
+    stay rejected for the rest of the battle: a slot rejected as "already in
+    battle" during a stale swap can otherwise be chosen again forever).
+    """
     if not state.in_battle or state.battle is None:
         return {"tool": "wait"}, "not in battle"
     adv = advisory or {}
@@ -193,14 +216,16 @@ def choose_battle_action(
     # Forced switch: active party mon is fainted (battler struct is the truth).
     forced = _active_fainted(state)
     if screen == "PARTY_MENU":
-        if forced:
-            tgt = _best_bench_switch(state, adv)
+        # gPartyMenu.action == SEND_OUT is the game's own forced-switch signal; it
+        # beats any stale HP/slot decode (B is ignored on that menu).
+        if forced or _forced_switch_menu(state):
+            tgt = _best_bench_switch(state, adv, excluded_slots)
             if tgt is not None:
                 return {"tool": "battle_switch", "slot": int(tgt.slot)}, f"forced switch -> {tgt.species}"
             return {"tool": "battle_continue"}, "forced switch with no healthy bench"
         return {"tool": "cancel_switch"}, "cancel optional party menu"
     if forced:
-        tgt = _best_bench_switch(state, adv)
+        tgt = _best_bench_switch(state, adv, excluded_slots)
         if tgt is not None and screen in ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "FORCED_SWITCH"):
             return {"tool": "battle_switch", "slot": int(tgt.slot)}, f"forced switch -> {tgt.species}"
         return {"tool": "battle_continue"}, "fainted active: advancing battle text"
@@ -236,7 +261,7 @@ def choose_battle_action(
     best = _best_damaging(adv)
     if best is None:
         # No usable damaging move in advisory (status-only or all out of PP).
-        tgt = _best_bench_switch(state, adv)
+        tgt = _best_bench_switch(state, adv, excluded_slots)
         if tgt is not None and _has_damaging_move(tgt):
             return {"tool": "battle_switch", "slot": int(tgt.slot)}, f"no damaging PP: switch to {tgt.species}"
         for m in _move_entries(adv):
@@ -248,7 +273,7 @@ def choose_battle_action(
         active_eff = _eff_value(best.get("eff", "1x"))
         dmg = _band_mid(best.get("dmg_pct_band", ""))
         if active_eff <= 0.5 or dmg <= 5.0:
-            tgt = _best_bench_switch(state, adv)
+            tgt = _best_bench_switch(state, adv, excluded_slots)
             if tgt is not None and _has_damaging_move(tgt):
                 # Only switch if the bench is actually stronger per advisory.
                 for bm in adv.get("bench_matchups") or []:

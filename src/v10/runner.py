@@ -550,6 +550,7 @@ class EngineV10:
                     self.driver.tap_button("A", max_frames=45)
                 return
             if state.ui_screen == "PARTY_MENU":
+                from ..menu_fsms import PartyMenuActuator
                 if state.battle and state.battle.active_own_slots:
                     active_slot = int(state.battle.active_own_slots[0])
                     active = state.party[active_slot - 1] if 1 <= active_slot <= len(state.party) else None
@@ -561,7 +562,9 @@ class EngineV10:
                         active_fainted = active_fainted or int(state.battle.own_battlers[0].hp) <= 0
                     except Exception:
                         pass
-                if active_fainted:
+                # The game's own action byte (SEND_OUT) beats any stale HP decode: B
+                # is ignored on a forced menu, so never fall through to B there.
+                if active_fainted or PartyMenuActuator.is_forced_menu(state):
                     # A fainted active mon has hp 0 anyway; do not exclude the reported
                     # active slot (it can be stale right after the game's party swap).
                     cands = [p for p in state.party
