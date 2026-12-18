@@ -74,10 +74,11 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
     own = (getattr(state, "x", None), getattr(state, "y", None))
     map_name = str(getattr(state, "map_name", ""))
     m = world.map(map_name) if world is not None else None
-    # Fossil object tiles are special: the Mt Moon B2F fossils sit in the only
-    # 2-tile corridor to the exit, one is taken, and RAM/pack disagree on which
-    # one is still solid (visible_objects can list the removed one). Never
-    # treat them as avoid; learned blocked_tiles below settles which is solid.
+    # Fossil object tiles: the Mt Moon B2F fossils stand in the only corridor out
+    # of the fossil chamber.  Live RAM's visible_objects is accurate (the taken
+    # fossil disappears from the list), so live fossil objects are solid tiles to
+    # avoid; the static pack lists BOTH fossils forever, so pack fossil entries
+    # are ignored (otherwise the freed corridor tile stays sealed after pickup).
     fossil_tiles: Set[Tuple[int, int]] = set()
     if m is not None:
         for o in getattr(m, "objects", []) or []:
@@ -88,7 +89,7 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
         y = getattr(o, "y", None)
         if x is None or y is None:
             continue
-        if (int(x), int(y)) != own and (int(x), int(y)) not in fossil_tiles:
+        if (int(x), int(y)) != own:
             out.add((int(x), int(y)))
     if m is not None:
         for o in getattr(m, "objects", []) or []:
@@ -173,6 +174,87 @@ def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8)
     return "ok", moved, 0, f"walked {moved} tile(s)"
 
 
+def _take_visible_fossil(ctx: SkillContext, st: GameStateV2) -> Optional[SkillOutcome]:
+    """Take a live fossil object that is blocking navigation (Mt Moon B2F).
+
+    The two fossils stand on the only corridor out of the fossil chamber, and the
+    static pack keeps them in the object list rather than the collision grid, so
+    paths plan straight through them, every walk returns BLOCKED, and
+    ``note_blocked`` then poisons the corridor so the chamber loses all region
+    edges (``no static route`` loops forever).  The real mechanic is to face the
+    fossil and press A through the "Do you want the <name> FOSSIL?" prompt until
+    the object disappears from RAM (its tile is then free).  Live
+    ``visible_objects`` is the truth: the taken fossil leaves the list.
+
+    Returns a running SkillOutcome (progress=True) when it walks to / takes a
+    fossil, or None when there is no fossil object to take on this map.
+    """
+    fossils: List[Tuple[int, int]] = []
+    for o in getattr(st, "visible_objects", None) or []:
+        x = getattr(o, "x", None)
+        y = getattr(o, "y", None)
+        if x is None or y is None:
+            continue
+        if (str(getattr(o, "kind", "")).lower() == "fossil"
+                or "fossil" in str(getattr(o, "script", "")).lower()):
+            fossils.append((int(x), int(y)))
+    if not fossils:
+        return None
+    cur = (int(st.x), int(st.y))
+    map_name = st.map_name
+    world = ctx.world
+
+    def live_fossil_tiles(s: GameStateV2) -> Set[Tuple[int, int]]:
+        out: Set[Tuple[int, int]] = set()
+        for o in getattr(s, "visible_objects", None) or []:
+            x, y = getattr(o, "x", None), getattr(o, "y", None)
+            if x is None or y is None:
+                continue
+            if (str(getattr(o, "kind", "")).lower() == "fossil"
+                    or "fossil" in str(getattr(o, "script", "")).lower()):
+                out.add((int(x), int(y)))
+        return out
+
+    # Adjacent right now: face it and press A until the object disappears.
+    for fx, fy in fossils:
+        if abs(fx - cur[0]) + abs(fy - cur[1]) != 1:
+            continue
+        direction = _dir_between(cur, (fx, fy))
+        if st.facing != direction:
+            _, st = ctx.driver.press_and_wait([direction], hold_frames=10, release_frames=6, max_frames=24)
+            ctx.state = st
+            if st.in_battle or st.ui_screen != "OVERWORLD":
+                return SkillOutcome("running", "interrupted while facing fossil",
+                                    f"nav:fossil:{fx}:{fy}", progress=True, state=st)
+        for _ in range(14):
+            _, st = ctx.driver.tap_button("A", max_frames=90)
+            ctx.state = st
+            if st.in_battle:
+                return SkillOutcome("running", "battle during fossil prompt",
+                                    f"nav:fossil:{fx}:{fy}", progress=True, state=st)
+            if (fx, fy) not in live_fossil_tiles(st):
+                return SkillOutcome("running", f"took fossil at ({fx},{fy})",
+                                    f"nav:fossil:{fx}:{fy}", progress=True, state=st)
+        return SkillOutcome("running", f"fossil prompt at ({fx},{fy}) did not clear",
+                            f"nav:fossil:{fx}:{fy}", state=st)
+
+    # Not adjacent: walk to an adjacent tile of the nearest reachable fossil.
+    avoid = _visible_object_avoid(st, world) - set(fossils)
+    for fx, fy in sorted(fossils, key=lambda p: abs(p[0] - cur[0]) + abs(p[1] - cur[1])):
+        adj = world.path_to_adjacent(map_name, cur, (fx, fy), avoid_warps=True,
+                                     allow_distance_2=False, avoid=avoid)
+        if adj is None or adj[0] is None:
+            continue
+        path = adj[0]
+        if not path:
+            return None
+        out = _walk_tiles(ctx, path, limit=8)
+        return SkillOutcome("running", f"walking to fossil ({fx},{fy}): {out[3]}",
+                            f"nav:fossil:{fx}:{fy}",
+                            progress=out[0] in ("ok", "map_changed"), state=ctx.state)
+    return None
+
+
 class NavigateSkill:
     name = "navigate"
     max_steps_budget = 600
@@ -215,9 +297,15 @@ class NavigateSkill:
         # cave-linked map cannot produce a route the bot cannot walk (trace #6).
         route = world.find_region_route(cur_map, (st.x, st.y), self.target_map, self.target_xy)
         if route is None:
+            rescue = _take_visible_fossil(ctx, st)
+            if rescue is not None:
+                return rescue
             return SkillOutcome("failed", f"no static route {cur_map} ({st.x},{st.y}) -> {self.target_map}",
                                 "nav:noroute", reason="no_route", required_state="route")
         if not route:
+            rescue = _take_visible_fossil(ctx, st)
+            if rescue is not None:
+                return rescue
             return SkillOutcome("failed", f"no local path to {self.target_xy} on {cur_map}", "nav:nopath",
                                 reason="no_local_path", required_state="route")
         edge = route[0]
@@ -235,6 +323,9 @@ class NavigateSkill:
                                     reason="no_border_exit", required_state="route")
             best = self._nearest_exit(world, cur_map, (st.x, st.y), exits, avoid=avoid)
             if best is None:
+                rescue = _take_visible_fossil(ctx, st)
+                if rescue is not None:
+                    return rescue
                 return SkillOutcome("failed", f"no path to {edge.direction} border tile on {cur_map}", "nav:noexitpath",
                                     reason="no_border_path", required_state="route")
             path, exit_xy = best
@@ -280,6 +371,9 @@ class NavigateSkill:
                 path = adj[0] if adj is not None else None
                 facing = adj[1] if adj is not None else None
             if path is None:
+                rescue = _take_visible_fossil(ctx, st)
+                if rescue is not None:
+                    return rescue
                 return SkillOutcome("failed", f"warp {warp_xy} unreachable on {cur_map}", "nav:warpnopath",
                                     reason="no_warp_path", required_state="route")
             if path:
@@ -349,6 +443,9 @@ class NavigateSkill:
         rented = (st.map_name != start_map) or (st.x, st.y) != start_pos
         key = f"nav:{start_map}:{start_pos[0]}:{start_pos[1]}:{path[-1] if path else start_pos}"
         if status == "blocked":
+            rescue = _take_visible_fossil(ctx, st)
+            if rescue is not None:
+                return rescue
             return SkillOutcome("failed", detail, key, progress=False, state=st)
         if status == "interrupt":
             return SkillOutcome("running", detail, key, progress=rented, state=st)
