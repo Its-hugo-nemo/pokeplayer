@@ -9,9 +9,58 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
+import json
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .battle_policy import choose_battle_action
+
+
+def load_battle_fixture(path: Any, emulator: Any = None) -> Dict[str, Any]:
+    """Resolve a captured battle-entry fixture and optionally load its savestate.
+
+    ``path`` may be the fixture directory (``index.json`` + ``battle_NN.ss1``)
+    or a single ``battle_NN.ss1`` file; metadata is read from the sibling
+    ``index.json``.  Captures are taken at the first stable ``BATTLE_ACTION``
+    frame, before any menu input, so loading one gives the outcome-tier replay
+    an identical starting state (RNG included).
+
+    ``emulator`` is an optional bus/emulator object exposing
+    ``load_state(path) -> bool`` and a ``decoder`` with ``read_state()``.  When
+    it is passed, the savestate is loaded and the decoded state is verified to
+    be the expected decision screen.  Returns a dict with keys ``savestate``,
+    ``meta``, ``loaded`` and (when loaded) ``state``.
+    """
+    p = Path(path)
+    if p.is_dir():
+        index_path = p / "index.json"
+        entries = json.loads(index_path.read_text()) if index_path.exists() else []
+        if not entries:
+            raise FileNotFoundError(f"no fixture entries in {p}")
+        meta = dict(entries[0])
+        ss_path = p / str(meta.get("savestate") or "")
+    else:
+        ss_path = p
+        index_path = p.parent / "index.json"
+        entries = json.loads(index_path.read_text()) if index_path.exists() else []
+        meta = next((dict(e) for e in entries if e.get("savestate") == p.name), {"id": p.stem})
+    if not ss_path.exists():
+        raise FileNotFoundError(f"missing savestate {ss_path}")
+    out: Dict[str, Any] = {"savestate": str(ss_path), "meta": meta, "loaded": False}
+    if emulator is not None:
+        ok = bool(emulator.load_state(str(ss_path)))
+        if not ok:
+            raise RuntimeError(f"emulator refused savestate {ss_path}")
+        state = getattr(getattr(emulator, "decoder", None), "read_state", lambda: None)()
+        if state is not None and meta.get("kind") == "battle_start":
+            if not (getattr(state, "in_battle", False)
+                    and getattr(state, "ui_screen", "") == "BATTLE_ACTION"):
+                raise AssertionError(
+                    f"fixture {ss_path.name} did not decode to BATTLE_ACTION "
+                    f"(in_battle={getattr(state, 'in_battle', None)}, "
+                    f"ui_screen={getattr(state, 'ui_screen', None)!r})")
+        out.update({"loaded": True, "state": state})
+    return out
 
 
 @dataclass

@@ -225,6 +225,35 @@ def test_planner_dex_is_generic_from_ledger_not_hardcoded_scripts():
     assert locs and locs[0]["map"] in WORLD.maps
 
 
+def test_load_battle_fixture_metadata_and_load(tmp_path):
+    import json
+    from src.v10.replay import load_battle_fixture
+    (tmp_path / "battle_00.ss1").write_bytes(b"stub")
+    (tmp_path / "index.json").write_text(json.dumps([{
+        "id": "battle_00", "savestate": "battle_00.ss1", "kind": "battle_start",
+        "map": "Route3", "battle_type": "WILD", "enemies": [],
+    }]))
+    res = load_battle_fixture(tmp_path)
+    assert res["loaded"] is False and res["meta"]["id"] == "battle_00"
+
+    class FakeEmu:
+        def __init__(self):
+            self.path = None
+            self.decoder = self
+
+        def load_state(self, p):
+            self.path = p
+            return True
+
+        def read_state(self):
+            return make_battle_state(ui_screen="BATTLE_ACTION")
+
+    emu = FakeEmu()
+    res = load_battle_fixture(tmp_path / "battle_00.ss1", emu)
+    assert res["loaded"] is True and emu.path and emu.path.endswith("battle_00.ss1")
+    assert res["state"].in_battle and res["state"].ui_screen == "BATTLE_ACTION"
+
+
 def test_battle_policy_attacks_best_move():
     st = make_battle_state()
     adv = {
