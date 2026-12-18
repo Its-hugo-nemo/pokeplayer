@@ -88,7 +88,31 @@ class Prologue:
         _, st = self.driver.press_and_wait([d], hold_frames=hold, release_frames=8, max_frames=70)
         return st if st is not None else self.read()
 
+    def _name_screen(self, st):
+        """Drive the FRLG naming keyboard with the verified NamingFSM (closed loop).
+
+        The old prologue just tapped A through the naming screen: A on the initial
+        cursor key typed ten A's, so the starter was literally named AAAAAAAAAA.
+        """
+        kind = str(getattr(st, "naming_screen_type", "") or "")
+        try:
+            from src.nicknames import pick_computer_nickname, used_names_from_state
+            if kind == "POKEMON":
+                name = pick_computer_nickname(used_names_from_state(st), st.frame)
+            elif kind == "RIVAL":
+                name = "Blue"
+            else:
+                name = "Red"
+            res = self.ctx.fsm("naming").enter_name(name)
+            print(f"[prologue] naming screen {kind}: entered {name!r} ok={res.ok} {res.detail}", flush=True)
+        except Exception as exc:
+            print(f"[prologue] naming error {type(exc).__name__}: {exc}", flush=True)
+        return self.read()
+
     def tap(self, btn: str = "A", max_frames: int = 45):
+        cur = self.read()
+        if btn.upper() == "A" and cur.ui_screen == "NAMING":
+            return self._name_screen(cur)
         self.actions += 1
         _, st = self.driver.tap_button(btn, max_frames=max_frames)
         return st if st is not None else self.read()

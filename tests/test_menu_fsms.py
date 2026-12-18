@@ -225,7 +225,7 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
 
     def test_battle_input_safari_move_learn_and_naming_grid(self) -> None:
         # NamingScreenData.currentPage: 1=UPPER, 2=LOWER, 0=SYMBOLS (FRLG keyboard)
-        self.assertEqual(NamingFSM.locate_char("."), (1, 0, 6))
+        self.assertEqual(NamingFSM.locate_char("."), (1, 0, 7))  # real grid: ABCDEF<space>. -> col 7
         self.assertEqual(NamingFSM.locate_char("A"), (1, 0, 0))
         self.assertEqual(NamingFSM.locate_char("a"), (2, 0, 0))
         self.assertEqual(NamingFSM.locate_char("7"), (0, 1, 2))
