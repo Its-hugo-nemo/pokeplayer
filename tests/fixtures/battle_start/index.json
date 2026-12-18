@@ -512,5 +512,933 @@
   "own_active_slots": [
    1
   ]
+ },
+ {
+  "id": "battle_09",
+  "savestate": "battle_09.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   17,
+   5
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 19,
+    "level": 11,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 68,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_10",
+  "savestate": "battle_10.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   25,
+   5
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 13,
+    "level": 9,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_11",
+  "savestate": "battle_11.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   36,
+   6
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 10,
+    "level": 11,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_12",
+  "savestate": "battle_12.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   40,
+   9
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 39,
+    "level": 14,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_13",
+  "savestate": "battle_13.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   17,
+   5
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 19,
+    "level": 11,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 68,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_14",
+  "savestate": "battle_14.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   25,
+   5
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 13,
+    "level": 9,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_15",
+  "savestate": "battle_15.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   36,
+   6
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 10,
+    "level": 11,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_16",
+  "savestate": "battle_16.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "Route3",
+  "pos": [
+   40,
+   9
+  ],
+  "battle_type": "TRAINER",
+  "is_trainer": true,
+  "enemies": [
+   {
+    "species_id": 39,
+    "level": 14,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_17",
+  "savestate": "battle_17.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 41,
+    "level": 7,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_18",
+  "savestate": "battle_18.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 41,
+    "level": 10,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_19",
+  "savestate": "battle_19.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 41,
+    "level": 7,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_20",
+  "savestate": "battle_20.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 41,
+    "level": 7,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_21",
+  "savestate": "battle_21.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 74,
+    "level": 8,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_22",
+  "savestate": "battle_22.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 46,
+    "level": 8,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_23",
+  "savestate": "battle_23.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 74,
+    "level": 8,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
+ },
+ {
+  "id": "battle_24",
+  "savestate": "battle_24.ss1",
+  "kind": "battle_start",
+  "ui_screen": "BATTLE_ACTION",
+  "map": "MtMoon_1F",
+  "pos": [
+   18,
+   37
+  ],
+  "battle_type": "WILD",
+  "is_trainer": false,
+  "enemies": [
+   {
+    "species_id": 41,
+    "level": 7,
+    "hp_pct": 100,
+    "status": "OK"
+   }
+  ],
+  "party": [
+   {
+    "slot": 1,
+    "species_id": 8,
+    "species": "Wartortle",
+    "level": 24,
+    "hp": 65,
+    "max_hp": 68
+   },
+   {
+    "slot": 2,
+    "species_id": 56,
+    "species": "Mankey",
+    "level": 5,
+    "hp": 19,
+    "max_hp": 19
+   },
+   {
+    "slot": 3,
+    "species_id": 19,
+    "species": "Rattata",
+    "level": 2,
+    "hp": 13,
+    "max_hp": 13
+   },
+   {
+    "slot": 4,
+    "species_id": 21,
+    "species": "Spearow",
+    "level": 3,
+    "hp": 15,
+    "max_hp": 15
+   }
+  ],
+  "own_active_slots": [
+   1
+  ]
  }
 ]
