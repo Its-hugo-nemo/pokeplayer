@@ -6,7 +6,7 @@ from src.menu_fsms import MenuResult
 from src.v10.ledger import ProgressLedger
 from src.v10.loopguard import LoopGuard
 from src.v10.replay import BattleSample, ReplayHarness, battle_fork_benchmark
-from src.v10.runner import EngineV10
+from src.v10.runner import EngineV10, TickResult
 from src.v10.skills import CatchSkill, HealSkill, NavigateSkill, SkillContext
 from src.v10.world import World
 from tests.v10_fixtures import FakeWorldDriver, make_battle_state, make_mon, make_state
@@ -234,3 +234,20 @@ def test_engine_restores_step_clock_from_ledger_persist(tmp_path):
     driver.bus = None
     eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, state_dir=tmp_path)
     assert eng.step_count == 1906
+
+
+def test_step_battle_routes_the_caught_mon_naming_screen_to_the_naming_handler():
+    # Successful catch opens the nickname keyboard with in_battle still set; the
+    # battle branch used to loop "naming screen (runner handles)" forever.
+    bstate = make_battle_state(ui_screen="NAMING")
+    bstate.naming_screen_type = "POKEMON"
+    driver = FakeWorldDriver(WORLD, bstate)
+    driver.bus = None
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD)
+    calls = []
+    eng._handle_naming = lambda s: calls.append(s.ui_screen) or TickResult(
+        eng.step_count, "done", "named", skill="naming")
+    led = ProgressLedger.from_state(bstate, WORLD, extra={})
+    res = eng._step_battle(bstate, led, "fp")
+    assert calls == ["NAMING"]
+    assert res.skill == "naming"

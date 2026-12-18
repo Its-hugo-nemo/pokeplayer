@@ -464,6 +464,21 @@ class EngineV10:
             return False
         return low.endswith("?") or bool(_CHOICE_MENU_RE.search(low))
 
+    def _handle_naming(self, state: GameStateV2) -> TickResult:
+        """Drive the Gen 3 naming keyboard to a computer-chosen name (also reached mid-battle:
+        the caught-mon nickname prompt keeps the in-battle flag set)."""
+        try:
+            if getattr(state, "naming_screen_type", "") == "POKEMON":
+                from ..nicknames import pick_computer_nickname, used_names_from_state
+                name = pick_computer_nickname(used_names_from_state(state), self.step_count)
+            else:
+                name = "RED" if getattr(state, "naming_screen_type", "") == "PLAYER" else "BLUE"
+            res = self.ctx.fsm("naming").enter_name(name)
+        except Exception as exc:
+            return TickResult(self.step_count, "failed", f"naming error: {exc}", skill="naming")
+        return self._tick_tail(res.state, "done" if res.ok else "failed", res.detail, "naming",
+                               action_key=f"naming:{name}", progress=res.ok, extra_checkpoint=False)
+
     def _advance_overworld_screen(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
         """Deterministic handling for non-battle modal screens; postcondition: advances RAM screen/dialogue or emits bounded stall."""
         if state.ui_screen == "EVOLUTION":
@@ -475,17 +490,7 @@ class EngineV10:
             return self._tick_tail(st, "done" if ok else "running", "evolution", "evolution", action_key="evolution",
                                    progress=ok, extra_checkpoint=False)
         if state.ui_screen == "NAMING":
-            try:
-                if getattr(state, "naming_screen_type", "") == "POKEMON":
-                    from ..nicknames import pick_computer_nickname, used_names_from_state
-                    name = pick_computer_nickname(used_names_from_state(state), self.step_count)
-                else:
-                    name = "RED" if getattr(state, "naming_screen_type", "") == "PLAYER" else "BLUE"
-                res = self.ctx.fsm("naming").enter_name(name)
-            except Exception as exc:
-                return TickResult(self.step_count, "failed", f"naming error: {exc}", skill="naming")
-            return self._tick_tail(res.state, "done" if res.ok else "failed", res.detail, "naming",
-                                   action_key=f"naming:{name}", progress=res.ok, extra_checkpoint=False)
+            return self._handle_naming(state)
         if state.ui_screen in _CLOSE_MENU_SCREENS:
             guard = self.guard.check_action(f"close:{state.ui_screen}", state_fp, "menu")
             if not guard.allow:
@@ -640,6 +645,12 @@ class EngineV10:
             pass
 
     def _step_battle(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
+        if state.ui_screen == "NAMING":
+            # A successful catch opens the nickname keyboard while in_battle stays
+            # set: BattleSkill only returned "naming screen (runner handles)" and the
+            # battle branch never handled it (17:25 fix run: 30+ steps naming loop,
+            # loop guard "repeated action battle:naming", then stalled).
+            return self._handle_naming(state)
         intent, target_species, allow_run = self._battle_intent()
         if ledger.enemy_shiny:
             intent, allow_run = "catch", True
