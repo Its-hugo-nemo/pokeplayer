@@ -19,7 +19,7 @@ WORLD = World.load()
 
 def test_catch_candidates_exclude_water_only_species():
     p = Planner(WORLD)
-    st = make_state(map_name="Route4", x=10, y=1, party=[make_mon(level=24)])
+    st = make_state(map_name="Route4", x=12, y=6, party=[make_mon(level=24)])
     ledger = ProgressLedger.from_state(st, WORLD, extra={"dex_owned": {8}})
     # Tentacool (72) on Route 4 is water_mons only -> not catchable by walking in grass.
     assert not [c for c in p.catch_candidates(ledger, [72]) if c[1] == 72]

@@ -72,28 +72,35 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
     """
     out: Set[Tuple[int, int]] = set()
     own = (getattr(state, "x", None), getattr(state, "y", None))
+    map_name = str(getattr(state, "map_name", ""))
+    m = world.map(map_name) if world is not None else None
+    # Fossil object tiles are special: the Mt Moon B2F fossils sit in the only
+    # 2-tile corridor to the exit, one is taken, and RAM/pack disagree on which
+    # one is still solid (visible_objects can list the removed one). Never
+    # treat them as avoid; learned blocked_tiles below settles which is solid.
+    fossil_tiles: Set[Tuple[int, int]] = set()
+    if m is not None:
+        for o in getattr(m, "objects", []) or []:
+            if "Fossil" in str(getattr(o, "script", "")):
+                fossil_tiles.add((int(getattr(o, "x", 0)), int(getattr(o, "y", 0))))
     for o in getattr(state, "visible_objects", []) or []:
         x = getattr(o, "x", None)
         y = getattr(o, "y", None)
         if x is None or y is None:
             continue
-        if (int(x), int(y)) != own:
+        if (int(x), int(y)) != own and (int(x), int(y)) not in fossil_tiles:
             out.add((int(x), int(y)))
-    if world is not None:
-        m = world.map(getattr(state, "map_name", ""))
-        if m is not None:
-            for o in getattr(m, "objects", []) or []:
-                ox, oy = getattr(o, "x", None), getattr(o, "y", None)
-                # The two Mt Moon fossils sit in the only 2-tile corridor to the
-                # B2F exit; one is removed when picked, so avoiding both would
-                # seal the corridor. They are interaction objects, not walkers.
-                if "Fossil" in str(getattr(o, "script", "")):
-                    continue
-                if ox is not None and oy is not None and (int(ox), int(oy)) != own:
-                    out.add((int(ox), int(oy)))
+    if m is not None:
+        for o in getattr(m, "objects", []) or []:
+            ox, oy = getattr(o, "x", None), getattr(o, "y", None)
+            if ox is None or oy is None or (int(ox), int(oy)) == own:
+                continue
+            if (int(ox), int(oy)) in fossil_tiles:
+                continue
+            out.add((int(ox), int(oy)))
     if world is not None:
         dynamic = getattr(world, "blocked_tiles", None) or {}
-        for tile in dynamic.get(str(getattr(state, "map_name", "")), set()) or set():
+        for tile in dynamic.get(map_name, set()) or set():
             if tile != own:
                 out.add(tile)
     return out
@@ -153,8 +160,7 @@ def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8)
             # walkable while a live NPC/remaining object stands there (fossil
             # corridor on Mt Moon B2F, scientist NPCs). Later paths avoid it.
             if ctx.world is not None:
-                ctx.world.blocked_tiles.setdefault(st.map_name, set()).add(
-                    (int(tile[0]), int(tile[1])))
+                ctx.world.note_blocked(st.map_name, (int(tile[0]), int(tile[1])))
             return "blocked", moved, 0, f"blocked walking {direction} to {tile} at ({st.x},{st.y})"
         moved += 1
     return "ok", moved, 0, f"walked {moved} tile(s)"
@@ -809,7 +815,7 @@ class TrainSkill:
             return self._train_map
         cands = []
         for name, m in world.maps.items():
-            if world.encounter_tiles(name):
+            if world.encounter_tiles(name) and m.encounters:
                 if name == st.map_name:
                     self._train_map = name
                     return name
@@ -846,42 +852,47 @@ class TrainSkill:
             if self._nav is None or self._nav.target_map != tmap:
                 self._nav = NavigateSkill(tmap)
             return self._nav.step(ctx)
-        m = ctx.world.map(tmap)
-        assert m is not None
-        grass = ctx.world.encounter_tiles(tmap)
-        if not grass:
-            return SkillOutcome("failed", f"{tmap} has no encounter tiles", "train:nograss")
-        # Pick the nearest encounter tile that is actually walkable from here (one-way
-        # ledges make the Manhattan-nearest tile unreachable on some maps; cave floors
-        # have encounters on every walkable tile, not just tall grass).
+        enc_tiles = ctx.world.encounter_tiles(tmap)
+        if not enc_tiles:
+            return SkillOutcome("failed", f"{tmap} has no encounter tiles", "train:nograss",
+                                reason="no_encounter_site", required_state="encounter_site")
         start = (st.x, st.y)
         avoid = _visible_object_avoid(st, ctx.world)
-        target, path = ctx.world.nearest_reachable_tile(tmap, start, set(grass), avoid=avoid)
+        target, path = ctx.world.pick_encounter_targets(tmap, start, avoid=avoid)
         if target is None or path is None:
-            dest = min(grass, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
+            dest = min(enc_tiles, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
             rr = ctx.world.find_region_route(tmap, start, tmap, dest)
             if rr is None or not rr:
-                return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "train:nopath",
+                return SkillOutcome("failed", f"no reachable encounter tile on {tmap} from {start}", "train:nopath",
                                     reason="no_grass_route", required_state="route")
             if self._nav is None or self._nav.target_map != tmap or self._nav.target_xy != dest:
                 self._nav = NavigateSkill(tmap, dest)
             return self._nav.step(ctx)
         if not path:
-            grass_set = set(grass)
-            for dx, dy in DIRS.values():
-                nb = (start[0] + dx, start[1] + dy)
-                if nb in grass_set and nb not in avoid:
-                    path = [nb]
-                    break
+            path = _adjacent_encounter_step(start, set(enc_tiles), avoid)
             if not path:
-                return SkillOutcome("running", f"training in grass at {start}", f"train:grass:{start[0]}:{start[1]}",
-                                    progress=True, state=st)
+                return SkillOutcome("running", f"training in encounter surface at {start}",
+                                    f"train:grass:{start[0]}:{start[1]}", progress=True, state=st)
         self._grass_ticks += 1
         if self._grass_ticks > 400:
             return SkillOutcome("failed", "no training progress", "train:budget")
         status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
         return SkillOutcome("running", f"training walk: {detail}", f"train:walk:{start[0]}:{start[1]}",
                             progress=status in ("ok", "map_changed"), state=ctx.state)
+
+
+def _adjacent_encounter_step(
+    start: Tuple[int, int],
+    enc_set: Set[Tuple[int, int]],
+    avoid: Set[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """Pick a 1-tile step to an adjacent encounter tile, avoiding visible NPCs first."""
+    for skip_avoid in (True, False):
+        for dx, dy in DIRS.values():
+            nb = (start[0] + dx, start[1] + dy)
+            if nb in enc_set and (not skip_avoid or nb not in avoid):
+                return [nb]
+    return []
 
 
 class CatchSkill:
@@ -903,7 +914,7 @@ class CatchSkill:
         assert st is not None
         cands = []
         for name, m in ctx.world.maps.items():
-            if ctx.world.encounter_tiles(name):
+            if ctx.world.encounter_tiles(name) and m.encounters:
                 route = ctx.world.find_map_route(st.map_name, name) if st.map_name in ctx.world.maps else None
                 cost = len(route) if route is not None else 50
                 cands.append((cost, name))
@@ -942,40 +953,34 @@ class CatchSkill:
             if self._nav is None or self._nav.target_map != tmap:
                 self._nav = NavigateSkill(tmap)
             return self._nav.step(ctx)
-        m = ctx.world.map(tmap)
-        assert m is not None
-        grass = ctx.world.encounter_tiles(tmap)
-        if not grass:
-            return SkillOutcome("failed", f"{tmap} has no encounter tiles", "catch:nograss")
+        enc_tiles = ctx.world.encounter_tiles(tmap)
+        if not enc_tiles:
+            return SkillOutcome("failed", f"{tmap} has no encounter tiles", "catch:nograss",
+                                reason="no_encounter_site", required_state="encounter_site")
         self._walk_ticks += 1
         if self._walk_ticks > 300:
             return SkillOutcome("failed", f"no target encounter on {tmap}", "catch:budget")
         start = (st.x, st.y)
         avoid = _visible_object_avoid(st, ctx.world)
-        target, path = ctx.world.nearest_reachable_tile(tmap, start, set(grass), avoid=avoid)
+        target, path = ctx.world.pick_encounter_targets(tmap, start, avoid=avoid)
         if target is None or path is None:
-            # No grass reachable in this tile region (one-way ledges): leave the region
-            # through the region graph (e.g. Route 4 west -> Mt Moon cave -> Route 4 east).
-            dest = min(grass, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
+            # No encounter tile reachable in this tile region (one-way ledges): leave the
+            # region through the region graph (e.g. Route 4 west -> Mt Moon -> Route 4 east).
+            dest = min(enc_tiles, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
             rr = ctx.world.find_region_route(tmap, start, tmap, dest)
             if rr is None:
-                return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "catch:nopath",
+                return SkillOutcome("failed", f"no reachable encounter tile on {tmap} from {start}", "catch:nopath",
                                     reason="no_grass_route", required_state="route")
             if self._nav is None or self._nav.target_map != tmap or self._nav.target_xy != dest:
                 self._nav = NavigateSkill(tmap, dest)
             return self._nav.step(ctx)
         if not path:
-            # Standing in tall grass already: step to an adjacent grass tile so the
-            # encounter roll keeps happening (an empty walk never advances a frame).
-            grass_set = set(grass)
-            for dx, dy in DIRS.values():
-                nb = (start[0] + dx, start[1] + dy)
-                if nb in grass_set and nb not in avoid:
-                    path = [nb]
-                    break
+            # Already on an encounter tile (grass or cave floor): step to an adjacent
+            # encounter tile so the encounter roll keeps happening.
+            path = _adjacent_encounter_step(start, set(enc_tiles), avoid)
             if not path:
-                return SkillOutcome("running", f"searching grass at {start}", f"catch:grass:{start[0]}:{start[1]}",
-                                    progress=True, state=st)
+                return SkillOutcome("running", f"searching encounter surface at {start}",
+                                    f"catch:grass:{start[0]}:{start[1]}", progress=True, state=st)
         status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
         return SkillOutcome("running", f"searching: {detail}", f"catch:walk:{start[0]}:{start[1]}",
                             progress=status in ("ok", "map_changed"), state=ctx.state)
