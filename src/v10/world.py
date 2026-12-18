@@ -166,6 +166,10 @@ class World:
 
     def __init__(self, pack: dict) -> None:
         self.pack = pack
+        # Tiles that blocked a walk step at runtime: live NPCs / remaining objects
+        # that the static pack cannot tell are present (e.g. the surviving Mt Moon
+        # fossil in a 2-tile corridor). Paths avoid them until the run ends.
+        self.blocked_tiles: Dict[str, Set[Tuple[int, int]]] = {}
         self.maps: Dict[str, WorldMap] = {}
         for name, m in pack.get("maps", {}).items():
             self.maps[name] = WorldMap(

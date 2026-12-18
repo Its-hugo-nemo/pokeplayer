@@ -91,6 +91,11 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
                     continue
                 if ox is not None and oy is not None and (int(ox), int(oy)) != own:
                     out.add((int(ox), int(oy)))
+    if world is not None:
+        dynamic = getattr(world, "blocked_tiles", None) or {}
+        for tile in dynamic.get(str(getattr(state, "map_name", "")), set()) or set():
+            if tile != own:
+                out.add(tile)
     return out
 
 
@@ -144,6 +149,12 @@ def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8)
         if res.reason == "FIELD_LOCKED":
             return "interrupt", moved, 0, f"field locked at {tile}"
         if res.reason in ("BLOCKED", "TIMEOUT") or (st.x, st.y) != tile:
+            # Remember the blocking tile for this map: the static pack can mark it
+            # walkable while a live NPC/remaining object stands there (fossil
+            # corridor on Mt Moon B2F, scientist NPCs). Later paths avoid it.
+            if ctx.world is not None:
+                ctx.world.blocked_tiles.setdefault(st.map_name, set()).add(
+                    (int(tile[0]), int(tile[1])))
             return "blocked", moved, 0, f"blocked walking {direction} to {tile} at ({st.x},{st.y})"
         moved += 1
     return "ok", moved, 0, f"walked {moved} tile(s)"

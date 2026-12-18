@@ -41,6 +41,16 @@ def test_object_avoid_includes_static_pack_npcs():
     assert (14, 11) not in avoid, "own tile must never be avoided"
 
 
+def test_blocked_tiles_are_avoided():
+    st = make_state(map_name="MtMoon_B2F", x=14, y=11)
+    WORLD.blocked_tiles["MtMoon_B2F"] = {(13, 7)}
+    try:
+        avoid = _visible_object_avoid(st, WORLD)
+        assert (13, 7) in avoid
+    finally:
+        WORLD.blocked_tiles.pop("MtMoon_B2F", None)
+
+
 def test_paused_task_emits_diagnostic_once_and_rearms(monkeypatch):
     state = make_state(map_name="Route3", x=10, y=9, party=[make_mon(level=5)])
     driver = FakeWorldDriver(WORLD, state)
