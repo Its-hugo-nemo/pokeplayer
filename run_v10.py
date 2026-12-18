@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from src.config import DEFAULT_MAP_GROUPS_PATH, DEFAULT_ROM_PATH, DEFAULT_SYM_PATH, V3Config
@@ -34,6 +35,10 @@ def main() -> int:
     parser.add_argument("--step-limit", type=int, default=0)
     parser.add_argument("--resume", action="store_true",
                         help="Load the newest checkpoint savestate if present")
+    parser.add_argument("--frame-png", type=Path, default=None,
+                        help="Viewer screenshot path (default <state-dir>/frame.png)")
+    parser.add_argument("--no-view", action="store_true",
+                        help="Do not write the viewer frame/view json")
     args = parser.parse_args()
 
     if not args.rom.exists():
@@ -66,13 +71,49 @@ def main() -> int:
     print("[v10] Pokemon LeafGreen deterministic runner | no LLM in hot loop")
     print(f"[v10] world maps={len(world.maps)} major_trainers={len(world.major_trainers)} "
           f"obtainable={len(world.obtainable_species)}")
+    frame_png = args.frame_png if args.frame_png is not None else (args.state_dir / "frame.png")
+    view_json = args.state_dir / "view.json"
+    recent = deque(maxlen=28)
+    last_view = 0.0
     steps = 0
     try:
         while True:
             res = engine.tick()
             if res.status != "idle" or res.action_key != "idle":
                 print(f"[v10 step {res.step}] {res.task or '-'} -> {res.status}: {res.detail}")
+                recent.append({"step": res.step, "status": res.status, "task": res.task or "",
+                               "detail": res.detail})
             steps += 1
+            now = time.time()
+            if not args.no_view and now - last_view >= 0.5:
+                last_view = now
+                try:
+                    st = engine.decoder.read_state()
+                    if frame_png:
+                        emu.screenshot(str(frame_png))
+                    prog = getattr(st, "progression", None)
+                    view = {
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                        "step": res.step, "status": res.status, "task": res.task or "",
+                        "detail": res.detail, "action_key": res.action_key,
+                        "map": getattr(st, "map_name", "") or "",
+                        "x": int(getattr(st, "x", 0) or 0), "y": int(getattr(st, "y", 0) or 0),
+                        "ui": getattr(st, "ui_screen", "") or "",
+                        "in_battle": bool(getattr(st, "in_battle", False)),
+                        "dialogue": getattr(st, "dialogue", "") or "",
+                        "money": int(getattr(prog, "money", 0) or 0) if prog is not None else 0,
+                        "badges": list(getattr(prog, "badges", []) or []) if prog is not None else [],
+                        "party": [{"species": getattr(p, "species", "?"), "level": int(getattr(p, "level", 0) or 0),
+                                   "hp": int(getattr(p, "hp", 0) or 0), "max_hp": int(getattr(p, "max_hp", 0) or 0)}
+                                  for p in (getattr(st, "party", []) or [])],
+                        "recent": list(recent),
+                    }
+                    tmp = view_json.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(view))
+                    tmp.replace(view_json)
+                except Exception as exc:  # viewer export must never stop the bot
+                    recent.append({"step": res.step, "status": "viewerr", "task": "",
+                                   "detail": f"view: {type(exc).__name__}: {exc}"})
             if args.step_limit and steps >= args.step_limit:
                 break
             if res.status == "idle":
