@@ -137,6 +137,10 @@ class WorldMap:
     def encounter_species_ids(self) -> Set[int]:
         return {int(e["species_id"]) for e in self.encounters if e.get("species_id")}
 
+    def has_land_encounters(self) -> bool:
+        """True iff this map defines any ``land_mons`` wild encounter slots."""
+        return any(str(e.get("slot", "")) == "land_mons" for e in self.encounters)
+
 
 @dataclass(frozen=True)
 class RegionEdge:
@@ -404,6 +408,75 @@ class World:
                     q.append(nxt)
         return visited
 
+    def encounter_tiles(self, map_name: str) -> List[Tuple[int, int]]:
+        """Walkable encounter surface for ``map_name`` (tall grass, or cave/indoor land floor).
+
+        Postcondition: returns tall-grass coordinates when the map has any;
+        otherwise, if the map defines ``land_mons`` encounters, returns all
+        passable floor tiles (``walkable`` and not a warp, ledge, or static
+        object tile); otherwise returns ``[]``.
+        """
+        cache = getattr(self, "_encounter_tiles_cache", None)
+        if cache is None:
+            cache = {}
+            self._encounter_tiles_cache = cache
+        if map_name in cache:
+            return cache[map_name]
+        m = self.maps.get(map_name)
+        if m is None:
+            return []
+        grass = m.grass_tiles()
+        if grass:
+            cache[map_name] = grass
+            return grass
+        if not m.has_land_encounters():
+            cache[map_name] = []
+            return []
+        warps = {(w.x, w.y) for w in m.warps}
+        objs = {(o.x, o.y) for o in m.objects}
+        tiles = [
+            (x, y)
+            for y in range(m.height)
+            for x in range(m.width)
+            if m.walkable(x, y) and (x, y) not in warps and (x, y) not in objs
+        ]
+        cache[map_name] = tiles
+        return tiles
+
+    def _nearest_reachable_in_set(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        targets: Set[Tuple[int, int]],
+        *,
+        avoid: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
+        """Directed BFS from ``start`` to the nearest tile in ``targets``."""
+        m = self.maps.get(map_name)
+        if m is None or not m.in_bounds(*start) or not targets:
+            return None, None
+        avoid_set = avoid or set()
+        warp_tiles = {(w.x, w.y) for w in m.warps}
+        visited: Set[Tuple[int, int]] = {start}
+        parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            if cur in targets:
+                path: List[Tuple[int, int]] = []
+                node = cur
+                while node != start:
+                    path.append(node)
+                    node = parent[node]
+                path.reverse()
+                return cur, path
+            for nxt in self._neighbors(m, cur, avoid=avoid_set, warp_tiles=warp_tiles):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    parent[nxt] = cur
+                    q.append(nxt)
+        return None, None
+
     def nearest_reachable_grass(
         self,
         map_name: str,
@@ -416,31 +489,31 @@ class World:
         if no grass tile is reachable.  No Manhattan candidate cap is applied.
         """
         m = self.maps.get(map_name)
-        if m is None or not m.in_bounds(*start):
+        if m is None:
             return None, None
-        grass_set = set(m.grass_tiles())
-        if not grass_set:
+        return self._nearest_reachable_in_set(map_name, start, set(m.grass_tiles()))
+
+    def pick_encounter_targets(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        *,
+        avoid: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
+        """Nearest reachable encounter tile on ``map_name`` from ``start``.
+
+        Postcondition: uses tall grass if present, else passable ``land_mons``
+        cave/indoor floor tiles; respects directed reachability (ledges) and
+        tries ``avoid`` (visible NPCs) before falling back to static tiles.
+        """
+        targets = set(self.encounter_tiles(map_name))
+        if not targets:
             return None, None
-        warp_tiles = {(w.x, w.y) for w in m.warps}
-        visited: Set[Tuple[int, int]] = {start}
-        parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
-        q = deque([start])
-        while q:
-            cur = q.popleft()
-            if cur in grass_set:
-                path: List[Tuple[int, int]] = []
-                node = cur
-                while node != start:
-                    path.append(node)
-                    node = parent[node]
-                path.reverse()
-                return cur, path
-            for nxt in self._neighbors(m, cur, avoid=set(), warp_tiles=warp_tiles):
-                if nxt not in visited:
-                    visited.add(nxt)
-                    parent[nxt] = cur
-                    q.append(nxt)
-        return None, None
+        if avoid:
+            res = self._nearest_reachable_in_set(map_name, start, targets, avoid=avoid)
+            if res[0] is not None:
+                return res
+        return self._nearest_reachable_in_set(map_name, start, targets)
 
     def find_tile_path(
         self,
