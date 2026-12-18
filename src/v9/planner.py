@@ -1,0 +1,266 @@
+"""V9 deterministic task planner (v9.0: no LLM).
+
+Expands the typed ledger + static world into one bounded task at a time.
+Progression is a static badge/E4-gated list; dex targeting is generic: missing
+species come from the ledger and locations from the static encounter tables -
+there are no per-species scripts.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from ..contracts import GameStateV2
+from .ledger import ProgressLedger
+from .world import World
+
+# Level targets by fight order (single progression list; not species-specific).
+# [gym 1..8, elite 1..4, champion]
+DEFAULT_LEVEL_TARGETS = {
+    ("gym", 1): 14, ("gym", 2): 19, ("gym", 3): 24, ("gym", 4): 29,
+    ("gym", 5): 34, ("gym", 6): 38, ("gym", 7): 42, ("gym", 8): 45,
+    ("elite_four", 1): 50, ("elite_four", 2): 51, ("elite_four", 3): 52,
+    ("elite_four", 4): 53, ("champion", 5): 55,
+}
+
+
+@dataclass(frozen=True)
+class Task:
+    kind: str  # heal | train | catch | challenge | explore | battle
+    params: Tuple[Tuple[str, Any], ...] = ()
+
+    @property
+    def param_dict(self) -> Dict[str, Any]:
+        return dict(self.params)
+
+    @property
+    def key(self) -> str:
+        p = ",".join(f"{k}={v}" for k, v in sorted(self.params))
+        return f"{self.kind}({p})"
+
+    @property
+    def label(self) -> str:
+        p = ", ".join(f"{k}={v}" for k, v in self.params)
+        return f"{self.kind} {p}".strip()
+
+
+def party_needs_healing(state: GameStateV2, ledger: Optional[ProgressLedger] = None) -> bool:
+    if not state.party:
+        return False
+    for p in state.party:
+        if getattr(p, "is_egg", False):
+            continue
+        if p.hp <= 0:
+            return True
+        if p.hp_pct <= 35:
+            return True
+        if getattr(p, "status_code", "OK") != "OK":
+            return True
+        damaging_pp = 0
+        damaging_max = 0
+        for mid, pp, mpp in zip(p.move_ids, p.pp, p.max_pp):
+            if int(mid or 0) and int(mpp or 0) > 0:
+                damaging_max += int(mpp)
+                damaging_pp += int(pp)
+        if damaging_max > 0 and damaging_pp <= max(1, int(damaging_max * 0.15)):
+            return True
+    return False
+
+
+class Planner:
+    def __init__(self, world: World, level_targets: Optional[Dict[Tuple[str, int], int]] = None) -> None:
+        self.world = world
+        self.level_targets = dict(DEFAULT_LEVEL_TARGETS if level_targets is None else level_targets)
+
+    # ----- helpers ---------------------------------------------------------
+    def level_target(self, trainer: Dict[str, Any]) -> int:
+        return int(self.level_targets.get((str(trainer.get("kind")), int(trainer.get("order", 0))), 30))
+
+    def next_major_fight(self, ledger: ProgressLedger) -> Optional[Dict[str, Any]]:
+        """First unbeaten major trainer in progression order (gyms first, then E4+champion)."""
+        report = ledger.major_trainers_report(self.world)
+        gyms = sorted([r for r in report if r["kind"] == "gym"], key=lambda r: r["order"])
+        beat_gyms = sum(1 for r in gyms if r["beaten"])
+        if beat_gyms < len(gyms):
+            for g in gyms:
+                if not g["beaten"]:
+                    return g
+            return None
+        # E4 + champion in order.
+        late = sorted([r for r in report if r["kind"] in ("elite_four", "champion")],
+                      key=lambda r: (r["order"], r["kind"] != "elite_four"))
+        for r in late:
+            if not r["beaten"]:
+                return r
+        return None
+
+    def less_than_two_party(self, state: GameStateV2) -> bool:
+        return sum(1 for p in state.party if not getattr(p, "is_egg", False)) < 2
+
+    def nearest_unvisited_landmark(self, ledger: ProgressLedger) -> Optional[str]:
+        missing = [m for m in self.world.landmarks if m not in ledger.visited_maps]
+        if not missing:
+            return None
+        if not ledger.map_name:
+            return missing[0]
+        scored = []
+        for m in missing:
+            route = self.world.find_map_route(ledger.map_name, m)
+            if route is not None:
+                scored.append((len(route), m))
+        if not scored:
+            return None
+        scored.sort()
+        return scored[0][1]
+
+    def pre_evolution_candidates(self, species_id: int) -> List[int]:
+        """Encounterable species in the same evolution family as ``species_id``."""
+        const_to_id = {v: k for k, v in self.world.species_constants.items()}
+        id_to_const = {v: k for k, v in const_to_id.items()}
+        # Build reverse evolution edges from the species-constant table.
+        rev: Dict[str, List[str]] = {}
+        for src, dests in self.world.evolutions.items():
+            for d in dests:
+                rev.setdefault(d, []).append(src)
+        root = id_to_const.get(int(species_id), "")
+        frontier = [root] if root else []
+        seen: Set[str] = set(frontier)
+        out: List[int] = []
+        while frontier:
+            c = frontier.pop()
+            for p in rev.get(c, []):
+                if p in seen:
+                    continue
+                seen.add(p)
+                sid = self.world.species_constants.get(p)
+                if sid and self.world.maps_with_species(int(sid)):
+                    out.append(int(sid))
+                frontier.append(p)
+        if self.world.maps_with_species(int(species_id)):
+            out.append(int(species_id))
+        return sorted(set(out))
+
+    def catch_candidates(self, ledger: ProgressLedger, missing: Iterable[int]) -> List[Tuple[str, int, Dict[str, Any]]]:
+        """(map, species_id, encounter) choices for missing species, nearest first."""
+        choices: List[Tuple[int, str, int, Dict[str, Any]]] = []
+        for sid in sorted(missing):
+            locs = self.world.where_to_find(int(sid), ledger.map_name)
+            if not locs:
+                for pre in self.pre_evolution_candidates(int(sid)):
+                    if pre in ledger.owned_species:
+                        # Owned pre-evolution: train to evolve (handled as train/evolve task).
+                        choices.append((97, ledger.map_name or "", pre, {"evolve_for": int(sid)}))
+                    else:
+                        for loc in self.world.where_to_find(pre, ledger.map_name):
+                            choices.append((50, loc["map"], pre, {**loc, "evolve_for": int(sid)}))
+                continue
+            for loc in locs:
+                route = self.world.find_map_route(ledger.map_name, loc["map"]) if ledger.map_name in self.world.maps else None
+                cost = len(route) if route is not None else 60
+                choices.append((cost, loc["map"], int(sid), loc))
+        choices.sort(key=lambda t: (t[0], t[1], t[2]))
+        return [(m, sid, info) for _, m, sid, info in choices]
+
+    # ----- main decision ---------------------------------------------------
+    def nearest_mart(self, current_map: str) -> Optional[str]:
+        marts = [n for n in self.world.maps if n.endswith("_Mart")]
+        if not marts:
+            return None
+        if current_map in marts:
+            return current_map
+        best = None
+        for m in marts:
+            route = self.world.find_map_route(current_map, m) if current_map in self.world.maps else None
+            if route is not None and (best is None or len(route) < best[0]):
+                best = (len(route), m)
+        return best[1] if best else marts[0]
+
+    def candidate_tasks(self, state: GameStateV2, ledger: ProgressLedger) -> List[Task]:
+        """All currently sensible tasks in priority order (used with block filtering)."""
+        out: List[Task] = []
+        # 1. Sustain.
+        if party_needs_healing(state, ledger):
+            heal_map = self.world.heal_map_for(state.map_name or ledger.map_name)
+            out.append(Task("heal", (("map", heal_map or ""),)))
+
+        # 2. Campaign: next major fight, training to its level target first.
+        nxt = self.next_major_fight(ledger)
+        if nxt is not None:
+            target_lvl = self.level_target(nxt)
+            party_levels = list(ledger.party_levels) or [p.level for p in state.party]
+            max_level = max(party_levels) if party_levels else 0
+            if max_level < target_lvl:
+                out.append(Task("train", (("level_target", target_lvl), ("trainer", nxt["name"]))))
+            if (
+                self.less_than_two_party(state)
+                and nxt["kind"] == "gym" and nxt["order"] <= 2
+                and any(b.qty > 0 for b in state.bag.poke_balls)
+            ):
+                out.append(Task("catch", (("map", ""), ("species_id", 0))))
+            out.append(Task("challenge", (
+                ("kind", nxt["kind"]), ("order", nxt["order"]),
+                ("trainer_id", nxt["trainer_id"]), ("map", nxt["map"]),
+            )))
+
+        # 3. Restock balls when a catch is next and the bag is empty.
+        if not any(b.qty > 0 for b in state.bag.poke_balls):
+            mart = self.nearest_mart(state.map_name or ledger.map_name)
+            if mart:
+                out.append(Task("restock", (("map", mart), ("purchases", ((4, 10),)))))
+
+        # 4. Exploration (all maps/landmarks).
+        target_map = self.nearest_unvisited_landmark(ledger)
+        if target_map is not None:
+            out.append(Task("explore", (("map", target_map),)))
+
+        # 5. Dex completion: generic, ledger + static encounter tables.
+        missing = ledger.missing_species(self.world)
+        if missing:
+            cands = self.catch_candidates(ledger, missing)
+            for m, sid, info in cands[:5]:
+                if "evolve_for" in info and sid in ledger.owned_species:
+                    out.append(Task("train", (("level_target", max(ledger.party_levels or [1]) + 5),
+                                              ("evolve_for", int(info["evolve_for"])))))
+                else:
+                    out.append(Task("catch", (("map", m), ("species_id", int(sid)))))
+        return out
+
+    def next_task(self, state: GameStateV2, ledger: ProgressLedger,
+                  blocked_keys: Optional[Set[str]] = None) -> Optional[Task]:
+        blocked = blocked_keys or set()
+        cands = self.candidate_tasks(state, ledger)
+        for t in cands:
+            if t.key not in blocked:
+                return t
+        return None
+
+
+class SupervisorV91:
+    """Event-driven planner hook (not used in v9.0).  Builds a compact digest and
+    validates a returned plan patch against the allowed task set."""
+
+    ALLOWED_KINDS = {"heal", "train", "catch", "challenge", "explore", "hunt_if_choice"}
+
+    @staticmethod
+    def digest(ledger: ProgressLedger, world: World, planner: Planner,
+               active_task: Optional[Task], last_outcomes: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "state": ledger.to_summary(),
+            "goals": {k: {"done": v["done"], "progress": v["progress"]} for k, v in ledger.goals(world).items()},
+            "missing_species": sorted(ledger.missing_species(world))[:20],
+            "next_auto_task": planner.next_task.__name__,
+            "active_task": active_task.label if active_task else None,
+            "recent_outcomes": last_outcomes[-5:],
+        }
+
+    @classmethod
+    def validate_patch(cls, patch: Dict[str, Any], allowed_task_keys: Iterable[str]) -> Tuple[bool, str]:
+        if not isinstance(patch, dict):
+            return False, "patch is not an object"
+        kind = patch.get("task_kind")
+        if kind not in cls.ALLOWED_KINDS:
+            return False, f"unknown task_kind {kind!r}"
+        key = patch.get("task_key")
+        if key is not None and key not in set(allowed_task_keys):
+            return False, f"task_key {key!r} not offered"
+        return True, ""

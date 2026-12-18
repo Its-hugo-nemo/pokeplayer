@@ -1,0 +1,464 @@
+"""V9 single-writer task runner.
+
+The runner is the only object that reads RAM, picks a task, executes a skill
+step and writes persistent state.  It has no supervisor thread, no override
+methods and no LLM calls in the hot loop: one state, one ledger, one task.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+
+from ..contracts import GameStateV2
+from .ledger import ProgressLedger, V9MemoryReader
+from .loopguard import LoopGuard, durable_fingerprint
+from .planner import Planner, Task, party_needs_healing
+from .skills import (
+    BattleSkill, ChallengeSkill, HealSkill, NavigateSkill, SkillContext, SkillOutcome,
+    ShopSkill, build_skill,
+)
+from .world import World
+
+_CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")
+
+
+@dataclass
+class TickResult:
+    step: int
+    status: str
+    detail: str = ""
+    task: Optional[str] = None
+    skill: Optional[str] = None
+    action_key: str = ""
+    stalled: bool = False
+    ledger: Optional[Dict[str, Any]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "step": self.step, "status": self.status, "detail": self.detail,
+            "task": self.task, "skill": self.skill, "action_key": self.action_key,
+            "stalled": self.stalled, "ledger": self.ledger,
+        }
+
+
+class EngineV9:
+    def __init__(
+        self,
+        bus: Any,
+        decoder: Any = None,
+        driver: Any = None,
+        world: Optional[World] = None,
+        planner: Optional[Planner] = None,
+        rom_ref: Any = None,
+        symbols: Any = None,
+        state_dir: Optional[Path | str] = None,
+        checkpoint_every: int = 100,
+        max_same_action: int = 2,
+        max_no_progress_steps: int = 8,
+    ) -> None:
+        from ..config import V2Config, V3Config
+        from ..frame_driver import FrameDriver
+        from ..ram_decoder import FairPlayRAMDecoder
+
+        self.bus = bus
+        self.rom_ref = rom_ref if rom_ref is not None else getattr(decoder, "rom_ref", None)
+        if decoder is None:
+            if self.rom_ref is None:
+                cfg = V3Config()
+                from ..rom_ref import RomSpeciesRef
+                self.rom_ref = RomSpeciesRef(cfg.rom_path, cfg.sym_path)
+            decoder = FairPlayRAMDecoder(bus, self.rom_ref, symbols=symbols)
+        self.decoder = decoder
+        self.symbols = symbols or getattr(decoder, "symbols", None)
+        self.driver = driver if driver is not None else FrameDriver(bus, decoder, V2Config())
+        self.world = world or World.load()
+        self.planner = planner or Planner(self.world)
+        self.memory_reader = V9MemoryReader(bus, self.symbols) if self.symbols is not None else None
+        self.guard = LoopGuard(max_same_action=max_same_action, max_no_progress_steps=max_no_progress_steps)
+        self.ctx = SkillContext(self.driver, self.world, self.rom_ref, self.guard)
+        self.state_dir = Path(state_dir) if state_dir else None
+        self.checkpoint_every = int(checkpoint_every)
+
+        self.step_count = 0
+        self.ledger: Optional[ProgressLedger] = None
+        self.active_task: Optional[Task] = None
+        self.active_skill: Any = None
+        self.active_battle: Optional[BattleSkill] = None
+        self.recent_outcomes: Deque[Dict[str, Any]] = deque(maxlen=16)
+        self._prev_in_battle = False
+        self._prev_ledger_fp: Any = None
+        self._last_checkpoint_step = -10 ** 9
+        self._stall_alerts = 0
+        self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
+        if self.state_dir:
+            lp = self.state_dir / "v9_ledger.json"
+            if lp.exists():
+                try:
+                    self._loaded_ledger_persist = json.loads(lp.read_text())
+                except Exception:
+                    self._loaded_ledger_persist = None
+
+    # ----- state -----------------------------------------------------------
+    def _read_extra(self, state: GameStateV2) -> Dict[str, Any]:
+        extra: Dict[str, Any] = {}
+        if self.memory_reader is not None:
+            try:
+                extra = self.memory_reader.read()
+            except Exception:
+                extra = {}
+        encounter_started = bool(
+            state.in_battle and state.battle is not None
+            and state.battle.battle_type == "WILD" and not self._prev_in_battle
+        )
+        extra["encounter_started"] = encounter_started
+        return extra
+
+    def _state_fp(self, state: GameStateV2, ledger: ProgressLedger) -> str:
+        party = tuple((p.species_id, p.level, p.hp, p.max_hp, p.status_code, tuple(p.pp)) for p in state.party)
+        enemy = ""
+        if state.battle is not None and state.battle.visible_enemies:
+            e = state.battle.visible_enemies[0]
+            enemy = f"{e.species_id}:{e.level}:{e.hp_pct}:{e.status_code}"
+        return "|".join([
+            state.ui_screen, state.map_name, f"{state.x},{state.y}", str(state.field_locked),
+            (state.dialogue or "")[:80], str(party)[:400], enemy,
+            str(len(ledger.badges)), str(ledger.money), str(len(ledger.defeated_trainers)),
+            str(len(ledger.owned_species)),
+        ])
+
+    def _observe(self) -> Tuple[GameStateV2, ProgressLedger]:
+        state = self.decoder.read_state()
+        extra = self._read_extra(state)
+        prev = self.ledger
+        ledger = ProgressLedger.from_state(state, self.world, extra=extra, previous=prev)
+        if self._loaded_ledger_persist is not None and prev is None:
+            ledger.restore_persist(self._loaded_ledger_persist)
+        ledger.step = self.step_count
+        # Track last wild species for reporting.
+        if state.in_battle and state.battle is not None and state.battle.battle_type == "WILD" and state.battle.visible_enemies:
+            ledger.last_wild_species = int(state.battle.visible_enemies[0].species_id)
+        return state, ledger
+
+    # ----- helpers ---------------------------------------------------------
+    def _drop_task(self, reason: str, fail: bool = True) -> None:
+        if self.active_task is not None:
+            if fail:
+                self.guard.fail_task(self.active_task.key)
+            self.record_outcome({"event": "task_end", "task": self.active_task.label, "reason": reason, "ok": not fail})
+        self.active_task = None
+        self.active_skill = None
+        self.active_battle = None
+        self.guard.reset_for_new_task()
+
+    def record_outcome(self, row: Dict[str, Any]) -> None:
+        row.setdefault("step", self.step_count)
+        row.setdefault("ts", __import__("time").time())
+        self.recent_outcomes.append(row)
+
+    def save_persist(self) -> None:
+        if not self.state_dir or self.ledger is None:
+            return
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        out = self.ledger.persist_dict()
+        out["saved_step"] = self.step_count
+        (self.state_dir / "v9_ledger.json").write_text(json.dumps(out, indent=1))
+
+    def maybe_checkpoint(self, state: GameStateV2) -> Optional[str]:
+        """Checkpoint only on a stable overworld screen; payload = ledger + task."""
+        if not self.state_dir:
+            return None
+        if not (state.in_game and state.ui_screen == "OVERWORLD" and not state.field_locked and not state.in_battle):
+            return None
+        if self.step_count - self._last_checkpoint_step < self.checkpoint_every:
+            return None
+        self._last_checkpoint_step = self.step_count
+        ck_dir = self.state_dir / "checkpoints"
+        ck_dir.mkdir(parents=True, exist_ok=True)
+        ss_path = ck_dir / f"v9_{self.step_count}.ss1"
+        saved = False
+        try:
+            saved = bool(self.bus.save_state(str(ss_path)))
+        except Exception:
+            saved = False
+        meta = {
+            "step": self.step_count,
+            "savestate": str(ss_path) if saved else None,
+            "screen": state.ui_screen,
+            "map": state.map_name,
+            "pos": [state.x, state.y],
+            "ledger": self.ledger.persist_dict() if self.ledger else {},
+            "task": self.active_task.key if self.active_task else None,
+        }
+        (ck_dir / "latest.json").write_text(json.dumps(meta, indent=1))
+        # Keep the newest 5 checkpoints.
+        files = sorted(ck_dir.glob("v9_*.ss1"), key=lambda p: p.stat().st_mtime)
+        for old in files[:-5]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        self.save_persist()
+        return str(ck_dir / "latest.json")
+
+    @staticmethod
+    def _dialogue_is_choice(text: str) -> bool:
+        return bool(re.search(r"\?|yes|no\b", (text or "").lower())) and "what will" not in (text or "").lower()
+
+    def _advance_overworld_screen(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
+        """Deterministic handling for non-battle modal screens."""
+        if state.ui_screen == "EVOLUTION":
+            ok, st = self.driver.wait_until(lambda s: s.ui_screen != "EVOLUTION", max_frames=240)
+            for _ in range(8):
+                if ok:
+                    break
+                ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "EVOLUTION", max_frames=45)
+            return self._tick_tail(st, "done" if ok else "running", "evolution", "evolution", action_key="evolution",
+                                   progress=ok, extra_checkpoint=False)
+        if state.ui_screen == "NAMING":
+            try:
+                if getattr(state, "naming_screen_type", "") == "POKEMON":
+                    from ..nicknames import pick_computer_nickname, used_names_from_state
+                    name = pick_computer_nickname(used_names_from_state(state), self.step_count)
+                else:
+                    name = "RED" if getattr(state, "naming_screen_type", "") == "PLAYER" else "BLUE"
+                res = self.ctx.fsm("naming").enter_name(name)
+            except Exception as exc:
+                return TickResult(self.step_count, "failed", f"naming error: {exc}", skill="naming")
+            return self._tick_tail(res.state, "done" if res.ok else "failed", res.detail, "naming",
+                                   action_key=f"naming:{name}", progress=res.ok, extra_checkpoint=False)
+        if state.ui_screen in _CLOSE_MENU_SCREENS:
+            guard = self.guard.check_action(f"close:{state.ui_screen}", state_fp, "menu")
+            if not guard.allow:
+                return TickResult(self.step_count, "running", f"menu close suppressed: {guard.reason}", skill="menu")
+            st = state
+            for _ in range(4):
+                if st.ui_screen not in _CLOSE_MENU_SCREENS:
+                    break
+                _, st = self.driver.tap_button("B", max_frames=60)
+            ok = st.ui_screen not in _CLOSE_MENU_SCREENS
+            return self._tick_tail(st, "done" if ok else "failed", f"closed {state.ui_screen} -> {st.ui_screen}",
+                                   "menu", action_key=f"close:{state.ui_screen}", progress=ok, extra_checkpoint=False)
+        # Field locked / dialogue / prompt screens in the overworld.
+        if state.ui_screen != "OVERWORLD" or state.field_locked:
+            key = f"overworld_screen:{state.ui_screen}:{(state.dialogue or '')[:40]}"
+            guard = self.guard.check_action(key, state_fp, "overworld_screen")
+            if not guard.allow:
+                self._stall_alerts += 1
+                # Wait frames without input to let animations/scripts finish; stop after 3.
+                if self._stall_alerts >= 3:
+                    return TickResult(self.step_count, "stalled",
+                                      f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
+                try:
+                    self.bus.tick_frames(30)
+                except Exception:
+                    pass
+                return TickResult(self.step_count, "running", "waiting out unresponsive screen", skill="overworld_screen")
+            self._stall_alerts = 0
+            before = (state.ui_screen, state.dialogue)
+            btn = "B" if self._dialogue_is_choice(state.dialogue) and "yes" in (state.dialogue or "").lower() and "no" not in (state.dialogue or "").lower() else "A"
+            _, st = self.driver.tap_button(btn, max_frames=45)
+            changed = (st.ui_screen, st.dialogue) != before
+            return self._tick_tail(st, "done" if changed else "running",
+                                   f"advanced {state.ui_screen} -> {st.ui_screen}", "overworld_screen",
+                                   action_key=key, progress=changed, extra_checkpoint=False)
+        return TickResult(self.step_count, "running", "unhandled screen")
+
+    # ----- battle ----------------------------------------------------------
+    def _battle_intent(self) -> Tuple[str, Optional[int], bool]:
+        t = self.active_task
+        if t is not None and t.kind == "catch":
+            p = t.param_dict
+            return "catch", int(p.get("species_id", 0) or 0) or None, True
+        return "fight", None, False
+
+    def _unstick_battle(self, state: GameStateV2) -> None:
+        """Deterministic last-resort for a repeated battle action (never repeats it)."""
+        try:
+            bf = self.ctx.fsm("battle")
+            if state.ui_screen == "BATTLE_TEXT":
+                self.driver.tap_button("A", max_frames=45)
+                return
+            if state.ui_screen == "PARTY_MENU":
+                if state.battle and state.battle.active_own_slots:
+                    active_slot = int(state.battle.active_own_slots[0])
+                    active = state.party[active_slot - 1] if 1 <= active_slot <= len(state.party) else None
+                else:
+                    active = None
+                if active is None or active.hp <= 0:
+                    cands = [p for p in state.party if p.hp > 0 and not getattr(p, "is_egg", False)]
+                    if cands:
+                        tgt = max(cands, key=lambda p: (p.level, p.hp, -p.slot))
+                        bf.execute_switch(tgt.slot, expected_mon=tgt)
+                        return
+                self.driver.tap_button("B", max_frames=90)
+                return
+            if state.battle is not None and state.battle.battle_type == "WILD":
+                bf.execute_run()
+                return
+            for slot, (pp, mname) in enumerate(zip(state.party[0].pp if state.party else [], state.party[0].moves if state.party else []), start=1):
+                if int(pp or 0) > 0 and mname != "-":
+                    bf.execute_move(slot)
+                    return
+            bf.execute_struggle()
+        except Exception:
+            pass
+
+    def _step_battle(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
+        intent, target_species, allow_run = self._battle_intent()
+        if ledger.enemy_shiny:
+            intent, allow_run = "catch", True
+        if self.active_battle is None:
+            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=allow_run)
+            self.guard.set_task(self.active_task.key if self.active_task else "battle")
+        skill = self.active_battle
+        before_fp = state_fp
+        pre_task = self.active_task.label if self.active_task else None
+        out = skill.step(self.ctx)
+        st = self.ctx.state or self.decoder.read_state()
+        if not st.in_battle:
+            self.record_outcome({"event": "battle_end", "detail": out.detail, "turns": skill.turns})
+            self.active_battle = None
+            return self._tick_tail(st, "done", out.detail, "battle", action_key=out.action_key,
+                                   progress=True, extra_checkpoint=False, task=pre_task)
+        decision = self.guard.check_action(out.action_key, before_fp, self.active_task.key if self.active_task else "battle")
+        if not decision.allow:
+            self.record_outcome({"event": "battle_loop_escape", "task": pre_task, "reason": decision.reason})
+            self._unstick_battle(st)
+            try:
+                st2 = self.decoder.read_state()
+            except Exception:
+                st2 = st
+            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=True)
+            return self._tick_tail(st2, "running", f"loop escape: {decision.reason}", "battle",
+                                   action_key="battle:unstick", progress=True, extra_checkpoint=False, task=pre_task)
+        return self._tick_tail(st, "running", out.detail, "battle", action_key=out.action_key,
+                               progress=out.progress, extra_checkpoint=False, task=pre_task)
+
+    # ----- tick ------------------------------------------------------------
+    def _tick_tail(self, st: GameStateV2, status: str, detail: str, skill: str, *,
+                   action_key: str = "", progress: bool = False, extra_checkpoint: bool = True,
+                   task: Optional[str] = None) -> TickResult:
+        self._prev_in_battle = bool(st.in_battle)
+        if progress:
+            self.guard.note_progress()
+        else:
+            self.guard.note_step_without_progress()
+        res = TickResult(
+            self.step_count, status, detail, task=task or (self.active_task.label if self.active_task else None),
+            skill=skill, action_key=action_key,
+            ledger={"goals": {k: v["done"] for k, v in self.ledger.goals(self.world).items()}} if self.ledger else None,
+        )
+        if extra_checkpoint:
+            self.maybe_checkpoint(st)
+        return res
+
+    def tick(self) -> TickResult:
+        self.step_count += 1
+        self.guard.begin_step()
+        state, ledger = self._observe()
+        self.ledger = ledger
+        self.ctx.state = state
+        self.ctx.ledger = ledger
+        self.guard.observe_ledger(ledger)
+        fp_durable = durable_fingerprint(ledger)
+        if self._prev_ledger_fp is not None and fp_durable != self._prev_ledger_fp:
+            self._stall_alerts = 0
+        self._prev_ledger_fp = fp_durable
+        state_fp = self._state_fp(state, ledger)
+
+        if not state.in_game:
+            self._prev_in_battle = False
+            return TickResult(self.step_count, "blocked", f"not in game ({state.ui_screen})", skill="idle")
+
+        # 1. Active battle (forced switch, moves, catch/flee, continue).
+        if state.in_battle and state.battle is not None:
+            return self._step_battle(state, ledger, state_fp)
+
+        # 2. Modal overworld screens (evolution, naming, menus, dialogue, prompts).
+        if state.ui_screen != "OVERWORLD" or state.field_locked:
+            return self._advance_overworld_screen(state, ledger, state_fp)
+
+        # 3. Stable overworld: task + skill step, single writer.
+        if self.active_task is not None and self.guard.task_blocked(self.active_task.key):
+            self._drop_task("task blacklisted after failure", fail=False)
+        if self.active_task is None or self.active_skill is None:
+            blocked: Set[str] = set()
+            chosen: Optional[Task] = None
+            while True:
+                cand = self.planner.next_task(state, ledger, blocked_keys=blocked)
+                if cand is None:
+                    break
+                if self.guard.task_blocked(cand.key):
+                    blocked.add(cand.key)
+                    continue
+                chosen = cand
+                break
+            if chosen is None:
+                return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates blocked)",
+                                       "planner", action_key="idle", progress=True, extra_checkpoint=False)
+            self.active_task = chosen
+            self.active_skill = build_skill(chosen, state, self.world, ledger)
+            self.guard.set_task(chosen.key)
+            self.guard.reset_for_new_task()
+            self.record_outcome({"event": "task_start", "task": chosen.label})
+
+        task = self.active_task
+        skill = self.active_skill
+        assert task is not None and skill is not None
+        before_fp = state_fp
+        out: SkillOutcome = skill.step(self.ctx)
+        st = self.ctx.state or state
+
+        decision = self.guard.check_action(out.action_key, before_fp, task.key)
+        if not decision.allow:
+            self._drop_task(f"loop guard: {decision.reason}", fail=True)
+            return self._tick_tail(st, "running", f"loop guard stopped task: {decision.reason}", task.kind,
+                                   action_key=out.action_key, progress=False, extra_checkpoint=False,
+                                   task=task.label)
+
+        if out.status == "done" or out.done:
+            self.record_outcome({"event": "task_done", "task": task.label, "detail": out.detail})
+            self._drop_task(out.detail, fail=False)
+            return self._tick_tail(st, "done", out.detail, task.kind, action_key=out.action_key,
+                                   progress=True, extra_checkpoint=False, task=task.label)
+        if out.status in ("failed", "blocked"):
+            self.record_outcome({"event": "task_fail", "task": task.label, "detail": out.detail,
+                                 "status": out.status})
+            self._drop_task(f"{out.status}: {out.detail}", fail=True)
+            return self._tick_tail(st, "running", f"task {out.status}: {out.detail}",
+                                   task.kind, action_key=out.action_key, progress=False,
+                                   extra_checkpoint=False, task=task.label)
+
+        if not out.progress:
+            self.guard.note_step_without_progress()
+            if self.guard.no_progress_exceeded():
+                self._drop_task(f"no progress for {self.guard.no_progress_steps} steps", fail=True)
+                return self._tick_tail(st, "running", "no-progress budget exceeded; task failed",
+                                       task.kind, action_key=out.action_key, progress=False, extra_checkpoint=False,
+                                       task=task.label)
+        else:
+            self.guard.note_progress()
+
+        budget = int(getattr(skill, "max_steps_budget", 400))
+        if self.guard.task_step_bound(budget):
+            self._drop_task(f"step budget {budget} exceeded", fail=True)
+            return self._tick_tail(st, "running", f"task step budget {budget} exceeded",
+                                   task.kind, action_key=out.action_key, progress=False, extra_checkpoint=False,
+                                   task=task.label)
+
+        self.maybe_checkpoint(st)
+        return TickResult(
+            self.step_count, "running", out.detail, task=task.label, skill=task.kind,
+            action_key=out.action_key,
+            ledger={"goals": {k: v["done"] for k, v in ledger.goals(self.world).items()}},
+        )
+
+    def close(self) -> None:
+        try:
+            self.driver.close()
+        except Exception:
+            pass

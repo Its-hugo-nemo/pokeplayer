@@ -1,0 +1,1177 @@
+"""RAM-verified Menu Micro-FSMs built on condition-driven FrameDriver.
+
+Eliminates every v1 blind-macro failure:
+- PartyMenuFSM computes dynamic HM/field-move offsets before SWITCH (never accidentally runs Cut/Fly/Dig!).
+- BagMenuFSM reads persistent gBagPositionStruct cursors across main pockets + FRLG TM Case / Berry Pouch,
+  selects specific Poke Ball tiers, selects exact Ether move slots, and NEVER cancels Evolution Stones with B!
+- HealPartyFSM verifies HP == max_hp AND status == 0 AND all_pp_full (fixing 0-PP early exits).
+- MoveLearnFSM cleanly drives CB2_ShowPokemonSummaryScreen to replace or skip moves.
+- PCStorageFSM operates across all 14 boxes with standalone deposit, withdraw, and swap.
+- BattleInputFSM verifies BATTLE_ACTION -> BATTLE_MOVE transition, handles 0-PP Struggle, Doubles, and Safari Zone.
+- NamingFSM uses the exact Gen 3 FRLG keyboard grid with free LLM-chosen names.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
+
+from .frame_driver import FrameDriver
+from .ram_decoder import GameStateV2, OwnPokemon
+
+# Exact Gen 3 FRLG Naming Screen Keyboard Grids (8 logical columns x 4 rows)
+# Fixed v1 bug: '.' and ',' are at col 6 ("ABCDEF. ", "GHIJKL, "), space at col 7.
+NAMING_GRID_UPPER = [
+    "ABCDEF. ",
+    "GHIJKL, ",
+    "MNOPQRS ",
+    "TUVWXYZ ",
+]
+NAMING_GRID_LOWER = [
+    "abcdef. ",
+    "ghijkl, ",
+    "mnopqrs ",
+    "tuvwxyz ",
+]
+NAMING_GRID_OTHERS = [
+    "01234    ",
+    "56789    ",
+    "!?♂♀/-   ",
+    "…\"\"''    ",
+]
+
+
+@dataclass
+class MenuResult:
+    ok: bool
+    status: str  # OK | EVOLUTION_STARTED | ABORTED | FAILED | TIMEOUT
+    detail: str
+    state: GameStateV2
+
+
+def _unwind_to_overworld(driver: FrameDriver, max_taps: int = 8) -> GameStateV2:
+    """Safely unwind menus back to unlocked OVERWORLD — NEVER presses B during EVOLUTION."""
+    st = driver.decoder.read_state()
+    for _ in range(max_taps):
+        if st.ui_screen == "EVOLUTION":
+            return st
+        if st.ui_screen == "OVERWORLD" and not st.field_locked:
+            return st
+        _, st = driver.tap_button("B", max_frames=36)
+    return st
+
+
+class PartyMenuFSM:
+    """RAM-verified Party Menu navigation with dynamic HM/field-move context menu offsets."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    def _party_context_menu_open(self, st: GameStateV2) -> bool:
+        return "do what with this" in str(getattr(st, "dialogue", "") or "").lower()
+
+    def navigate_to_slot(self, target_slot: int, max_steps: int = 16) -> MenuResult:
+        """Steer gPartyMenu.slotId (0-based) cleanly to target_slot (1-based)."""
+        target_idx = target_slot - 1
+        st = self.driver.decoder.read_state()
+        if st.ui_screen != "PARTY_MENU":
+            return MenuResult(False, "FAILED", f"Expected PARTY_MENU, got {st.ui_screen}.", st)
+
+        no_move = 0
+        for _ in range(max_steps):
+            # V15: FRLG's "Do what with this PKMN?" context menu overlays PARTY_MENU and also
+            # decodes as PARTY_MENU. DOWN there moves the context cursor, not party slotId, so
+            # blind navigation looped 12x and reported "Failed to reach slot N (at 1)". Close
+            # the overlay first (B returns to the party list, not out of the menu).
+            if self._party_context_menu_open(st):
+                _, st = self.driver.tap_button(
+                    "B",
+                    predicate=lambda s: s.ui_screen != "PARTY_MENU" or "do what with this" not in str(getattr(s, "dialogue", "") or "").lower(),
+                    max_frames=24,
+                )
+                if st.ui_screen != "PARTY_MENU":
+                    return MenuResult(False, "ABORTED", f"Left PARTY_MENU while closing context menu ({st.ui_screen}).", st)
+                continue
+            cur = st.party_menu_slot
+            if cur == target_idx:
+                return MenuResult(True, "OK", f"Cursor on slot {target_slot}.", st)
+            # In Gen 3 Party Menu, DOWN/UP wraps through CANCEL (6 or 7). Move toward target_idx.
+            btn = "DOWN" if (cur < target_idx or cur >= 6) else "UP"
+            _, st = self.driver.tap_button(btn, predicate=lambda s, prev=cur: s.party_menu_slot != prev, max_frames=30)
+            if st.ui_screen != "PARTY_MENU":
+                return MenuResult(False, "ABORTED", f"Left PARTY_MENU unexpectedly ({st.ui_screen}).", st)
+            if st.party_menu_slot == cur:
+                no_move += 1
+                if no_move >= 2:
+                    # The first key can be dropped during the menu-open transition; if two
+                    # taps did nothing, an undecoded context overlay may be open. B closes the
+                    # overlay (or, if none is open, backs out so the caller can retry cleanly).
+                    _, st2 = self.driver.tap_button("B", max_frames=20)
+                    if st2.ui_screen != "PARTY_MENU":
+                        return MenuResult(False, "ABORTED", f"Party menu closed while navigating ({st2.ui_screen}).", st2)
+                    st = st2
+                    no_move = 0
+            else:
+                no_move = 0
+        return MenuResult(False, "TIMEOUT", f"Failed to reach party slot {target_slot} (at {st.party_menu_slot + 1}).", st)
+
+    def _start_menu_pokemon_row(self, state: GameStateV2) -> int:
+        """Exact FRLG Start Menu row index for POKEMON (accounting for Pokedex & Safari RETIRE)."""
+        row = 0
+        if state.progression.safari_mode:
+            row += 1  # RETIRE is top entry in Safari Zone
+        if state.progression.has_pokedex:
+            row += 1  # POKEDEX precedes POKEMON
+        return row
+
+    def open_party_from_overworld(self) -> MenuResult:
+        st = self.driver.decoder.read_state()
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return MenuResult(False, "FAILED", f"Cannot open Start Menu from {st.ui_screen}.", st)
+
+        ok, st = self.driver.tap_button("START", predicate=lambda s: s.ui_screen == "START_MENU", max_frames=45)
+        if not ok:
+            return MenuResult(False, "FAILED", "START did not open Start Menu.", st)
+
+        target_row = self._start_menu_pokemon_row(st)
+        for _ in range(8):
+            if st.start_menu_cursor == target_row:
+                break
+            btn = "DOWN" if st.start_menu_cursor < target_row else "UP"
+            prev_c = st.start_menu_cursor
+            _, st = self.driver.tap_button(btn, predicate=lambda s, p=prev_c: s.start_menu_cursor != p, max_frames=24)
+
+        ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "PARTY_MENU", max_frames=90)
+        if not ok:
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, "FAILED", "Failed to enter PARTY_MENU from Start Menu.", st)
+        return MenuResult(True, "OK", "Opened PARTY_MENU.", st)
+
+    def swap_party_lead(self, slot: int) -> MenuResult:
+        """Swap `slot` (2..6) into Slot 1 using dynamic field-move offset for SWITCH."""
+        st = self.driver.decoder.read_state()
+        if not (2 <= slot <= len(st.party)):
+            return MenuResult(False, "FAILED", f"Invalid lead swap slot {slot}.", st)
+
+        target_mon = st.party[slot - 1]
+        # CRITICAL FRLG FIX: Field moves (Cut/Fly/Surf/Strength/Flash/Dig/etc.) appear BEFORE SWITCH!
+        # Context menu order: [0: SUMMARY, 1..K: field moves, K+1: SWITCH, K+2: ITEM, K+3: CANCEL]
+        switch_down_presses = 1 + len(target_mon.field_moves)
+
+        opened = self.open_party_from_overworld()
+        if not opened.ok:
+            return opened
+
+        nav = self.navigate_to_slot(slot)
+        if not nav.ok:
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, nav.status, nav.detail, st)
+
+        # Open context menu for target mon
+        _, st = self.driver.tap_button("A", max_frames=24)
+        for _ in range(switch_down_presses):
+            _, st = self.driver.tap_button("DOWN", max_frames=18)
+        # Confirm SWITCH
+        _, st = self.driver.tap_button("A", max_frames=24)
+
+        # Move cursor to Slot 1 and confirm swap
+        nav1 = self.navigate_to_slot(1)
+        if not nav1.ok:
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, nav1.status, nav1.detail, st)
+
+        _, st = self.driver.tap_button("A", max_frames=36)
+        st = _unwind_to_overworld(self.driver)
+        if st.party and st.party[0].pid == target_mon.pid:
+            return MenuResult(True, "OK", f"Swapped {target_mon.species} into Lead Slot 1.", st)
+        return MenuResult(False, "FAILED", "Lead Pokemon PID did not update after swap.", st)
+
+    def battle_switch(self, target_party_slot: int, expected_mon: Optional[OwnPokemon] = None) -> MenuResult:
+        """V8: delegate to the robust BattleInputFSM.execute_switch (kept for compatibility)."""
+        return BattleInputFSM(self.driver).execute_switch(target_party_slot, expected_mon=expected_mon)
+
+
+class BagMenuFSM:
+    """RAM-verified Bag Menu FSM using live gBagPositionStruct across all 5 FRLG pockets."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+        self.party_fsm = PartyMenuFSM(driver)
+
+    def _start_menu_bag_row(self, state: GameStateV2) -> int:
+        row = 0
+        if state.progression.safari_mode:
+            row += 1
+        if state.progression.has_pokedex:
+            row += 1
+        if len(state.party) > 0:
+            row += 1
+        return row
+
+    def open_bag(self) -> MenuResult:
+        st = self.driver.decoder.read_state()
+        if st.ui_screen == "BAG_MENU":
+            return MenuResult(True, "OK", "Bag already open.", st)
+
+        if st.in_battle and st.ui_screen == "BATTLE_ACTION":
+            # BAG is top-right (action_cursor == 1)
+            if st.battle and st.battle.action_cursor in (0, 2):
+                _, st = self.driver.tap_button("RIGHT", max_frames=20)
+            if st.battle and st.battle.action_cursor in (2, 3):
+                _, st = self.driver.tap_button("UP", max_frames=20)
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=90)
+            return MenuResult(ok, "OK" if ok else "FAILED", "Opened battle BAG_MENU." if ok else "Failed to open battle bag.", st)
+
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return MenuResult(False, "FAILED", f"Cannot open Bag from {st.ui_screen}.", st)
+
+        ok, st = self.driver.tap_button("START", predicate=lambda s: s.ui_screen == "START_MENU", max_frames=45)
+        if not ok:
+            return MenuResult(False, "FAILED", "START did not open Start Menu.", st)
+        target_row = self._start_menu_bag_row(st)
+        for _ in range(8):
+            if st.start_menu_cursor == target_row:
+                break
+            btn = "DOWN" if st.start_menu_cursor < target_row else "UP"
+            prev_c = st.start_menu_cursor
+            _, st = self.driver.tap_button(btn, predicate=lambda s, p=prev_c: s.start_menu_cursor != p, max_frames=24)
+        ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=90)
+        return MenuResult(ok, "OK" if ok else "FAILED", "Opened overworld BAG_MENU." if ok else "Failed to open bag.", st)
+
+    def _select_main_pocket(self, target_pocket: int) -> MenuResult:
+        """Steer FRLG's 3 main Bag pockets (0=Items, 1=Key Items, 2=Poke Balls) via live gBagPositionStruct."""
+        st = self.driver.decoder.read_state()
+        for _ in range(5):
+            if st.bag.active_pocket == target_pocket:
+                return MenuResult(True, "OK", f"Selected pocket {target_pocket}.", st)
+            btn = "RIGHT" if st.bag.active_pocket < target_pocket else "LEFT"
+            prev_p = st.bag.active_pocket
+            _, st = self.driver.tap_button(btn, predicate=lambda s, p=prev_p: s.bag.active_pocket != p, max_frames=30)
+        return MenuResult(False, "FAILED", f"Could not switch to bag pocket {target_pocket}.", st)
+
+    def _select_item_in_pocket(self, pocket_idx: int, item_id: int) -> MenuResult:
+        """Steer live persistent cursor + scroll in `gBagPositionStruct` to exact `item_id`."""
+        st = self.driver.decoder.read_state()
+        pocket_names = ("items", "key_items", "poke_balls", "tm_case", "berry_pouch")
+        items = st.bag.pocket_list(pocket_names[pocket_idx])
+        target_idx = next((i for i, it in enumerate(items) if it.item_id == item_id), -1)
+        if target_idx < 0:
+            return MenuResult(False, "FAILED", f"item_id {item_id} not found in pocket {pocket_names[pocket_idx]}.", st)
+
+        for _ in range(len(items) + 6):
+            cur_idx = st.bag.cursor_pos[pocket_idx] + st.bag.scroll_pos[pocket_idx]
+            if cur_idx == target_idx:
+                return MenuResult(True, "OK", f"Cursor aligned on item index {target_idx}.", st)
+            btn = "DOWN" if cur_idx < target_idx else "UP"
+            _, st = self.driver.tap_button(
+                btn,
+                predicate=lambda s, p=pocket_idx, prev=cur_idx: (s.bag.cursor_pos[p] + s.bag.scroll_pos[p]) != prev,
+                max_frames=24,
+            )
+        return MenuResult(False, "TIMEOUT", f"Failed to align cursor to item_id {item_id}.", st)
+
+    def use_item(
+        self,
+        pocket: str,
+        item_id: int,
+        target_slot: Optional[int] = None,
+        move_slot: Optional[int] = None,
+    ) -> MenuResult:
+        """Use item from items/key_items/poke_balls/tm_case/berry_pouch with Evolution Stone safety."""
+        opened = self.open_bag()
+        if not opened.ok:
+            return opened
+
+        pocket_map = {"items": 0, "key_items": 1, "poke_balls": 2}
+        if pocket in pocket_map:
+            p_idx = pocket_map[pocket]
+            sel_p = self._select_main_pocket(p_idx)
+            if not sel_p.ok:
+                return sel_p
+            sel_i = self._select_item_in_pocket(p_idx, item_id)
+            if not sel_i.ok:
+                return sel_i
+        else:
+            # FRLG TM Case & Berry Pouch live inside Key Items pocket (pocket 1)
+            sel_p = self._select_main_pocket(1)
+            if not sel_p.ok:
+                return sel_p
+            container_name = "tm case" if pocket == "tm_case" else "berry pouch"
+            st = self.driver.decoder.read_state()
+            container = next((it for it in st.bag.key_items if container_name in it.name.lower()), None)
+            if container is None:
+                return MenuResult(False, "FAILED", f"{container_name} not in Key Items pocket.", st)
+            sel_c = self._select_item_in_pocket(1, container.item_id)
+            if not sel_c.ok:
+                return sel_c
+            # Open TM Case / Berry Pouch (A -> USE -> A)
+            _, st = self.driver.tap_button("A", max_frames=30)
+            _, st = self.driver.tap_button("A", max_frames=45)
+            p_idx = 3 if pocket == "tm_case" else 4
+            sel_i = self._select_item_in_pocket(p_idx, item_id)
+            if not sel_i.ok:
+                return sel_i
+
+        # Select item -> USE
+        _, st = self.driver.tap_button("A", max_frames=24)
+        _, st = self.driver.tap_button("A", max_frames=60)
+
+        # If target party slot needed (Potions, Revives, Status heals, Ethers, Evolution Stones, TMs/HMs)
+        if st.ui_screen == "PARTY_MENU" and target_slot is not None:
+            nav = self.party_fsm.navigate_to_slot(target_slot)
+            if not nav.ok:
+                return nav
+            _, st = self.driver.tap_button("A", max_frames=60)
+            # Ether/Elixir move selection prompt
+            if move_slot is not None and st.ui_screen == "PARTY_MENU":
+                for _ in range(max(0, move_slot - 1)):
+                    _, st = self.driver.tap_button("DOWN", max_frames=18)
+                _, st = self.driver.tap_button("A", max_frames=60)
+
+        # CRITICAL EVOLUTION STONE GUARD: NEVER press B if evolution scene started!
+        if st.ui_screen == "EVOLUTION":
+            return MenuResult(True, "EVOLUTION_STARTED", "Evolution scene triggered; B-unwind suppressed.", st)
+
+        if not st.in_battle and st.ui_screen not in ("OVERWORLD", "MOVE_LEARN"):
+            st = _unwind_to_overworld(self.driver)
+            if st.ui_screen == "EVOLUTION":
+                return MenuResult(True, "EVOLUTION_STARTED", "Evolution scene started after item use.", st)
+        return MenuResult(True, "OK", f"Used item_id {item_id} from {pocket}.", st)
+
+
+class MoveLearnFSM:
+    """RAM-verified FSM for Gen 3 CB2_ShowPokemonSummaryScreen move-learn / move-forget."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    def decide(self, action: str, replace_slot: Optional[int] = None) -> MenuResult:
+        st = self.driver.decoder.read_state()
+        if st.ui_screen == "MOVE_LEARN_PROMPT":
+            # In-battle YES/NO prompt "Delete a move to make room for X?" (cursor starts on YES).
+            # There is no forget screen yet: A accepts YES and opens the summary screen, B declines.
+            if action == "skip":
+                ok, st = self.driver.tap_button(
+                    "B", predicate=lambda s: s.ui_screen != "MOVE_LEARN_PROMPT", max_frames=120
+                )
+                return MenuResult(ok, "OK" if ok else "FAILED", "Skipped learning new move." if ok else "Skip failed.", st)
+            if action == "replace" and replace_slot in (1, 2, 3, 4):
+                _, st = self.driver.tap_button("A", max_frames=24)
+                if st.ui_screen != "MOVE_LEARN":
+                    st = settle_screen(self.driver, ("MOVE_LEARN",), max_frames=120, confirm_frames=3)
+                if st.ui_screen != "MOVE_LEARN":
+                    return MenuResult(False, "FAILED", f"Learn prompt YES did not open the forget screen (got {st.ui_screen}).", st)
+            else:
+                return MenuResult(False, "FAILED", f"Invalid move-learn action={action}, slot={replace_slot}.", st)
+        if st.ui_screen != "MOVE_LEARN":
+            # The learn/forget screen slides in and its control-fn pointer can briefly read
+            # BATTLE_TEXT/SUMMARY for a few frames. Settle before failing: bailing here
+            # leaves the prompt open, and the next blind A press overwrites slot 1.
+            st = settle_screen(self.driver, ("MOVE_LEARN",), max_frames=120, confirm_frames=3)
+        if st.ui_screen != "MOVE_LEARN":
+            return MenuResult(False, "FAILED", f"Expected MOVE_LEARN screen, got {st.ui_screen}.", st)
+
+        if action == "skip":
+            # Press B to cancel forgetting -> confirm YES to give up learning
+            _, st = self.driver.tap_button("B", max_frames=45)
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "MOVE_LEARN", max_frames=90)
+            return MenuResult(ok, "OK" if ok else "FAILED", "Skipped learning new move." if ok else "Skip failed.", st)
+
+        if action == "replace" and replace_slot in (1, 2, 3, 4):
+            # Move cursor from slot 1 to replace_slot
+            for _ in range(replace_slot - 1):
+                _, st = self.driver.tap_button("DOWN", max_frames=18)
+            _, st = self.driver.tap_button("A", max_frames=36)
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "MOVE_LEARN", max_frames=90)
+            return MenuResult(
+                ok,
+                "OK" if ok else "FAILED",
+                f"Replaced move slot {replace_slot}." if ok else f"Failed replacing slot {replace_slot}.",
+                st,
+            )
+
+        return MenuResult(False, "FAILED", f"Invalid move-learn action={action}, slot={replace_slot}.", st)
+
+
+class HealPartyFSM:
+    """Verifies full HP, status == 0, AND full PP restoration (never exits early on 0 PP)."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    @staticmethod
+    def party_fully_restored(state: GameStateV2) -> bool:
+        if not state.party:
+            return True
+        return all(
+            (p.hp == p.max_hp and p.status == 0 and p.all_pp_full)
+            for p in state.party
+            if not p.is_egg
+        )
+
+    def heal_facing_healer(self, post_heal_overlap: Optional[Callable[[], object]] = None) -> Tuple[MenuResult, Optional[object]]:
+        """Talk to the NPC we are facing and carry the heal conversation to the end.
+
+        FRLG prints every line at the player's text speed and only then shows the
+        YES/NO prompt / runs the heal script, so blind fixed-frame mashing desyncs.
+        Drive the script off live RAM instead:
+          * press A once and wait for the field lock (the conversation actually started);
+          * while the script holds the field, press A to page text / accept the default YES;
+          * when the script releases the field: party restored => success;
+            still hurt => this NPC was not a healer (the caller may try the next one).
+        """
+        st = self.driver.decoder.read_state()
+        if st.field_locked or st.ui_screen != "OVERWORLD":
+            st = _unwind_to_overworld(self.driver)
+        _, st = self.driver.tap_button("A", predicate=lambda s: s.field_locked or s.in_battle, max_frames=60)
+        if st.in_battle:
+            return MenuResult(False, "BATTLE", "A battle started instead of a heal conversation.", st), None
+        if not st.field_locked:
+            return MenuResult(False, "NO_TALK", "Talking to this NPC did not start a conversation.", st), None
+
+        fut = self.driver.start_overlapped_task(post_heal_overlap) if post_heal_overlap is not None else None
+        elapsed = 0
+        while elapsed < 1200:
+            st = self.driver.decoder.read_state()
+            if not st.field_locked and not st.in_battle and st.ui_screen == "OVERWORLD":
+                if self.party_fully_restored(st):
+                    return MenuResult(True, "OK", "Party fully restored (HP, status, and PP).", st), fut
+                # Script released the field without healing. Give a short grace window in case
+                # a chained heal script is about to start; otherwise this NPC is not a healer.
+                restarted, st2 = self.driver.wait_until(
+                    lambda s: s.field_locked or s.in_battle or s.ui_screen != "OVERWORLD", max_frames=24
+                )
+                if restarted:
+                    continue
+                st = st2
+                if self.party_fully_restored(st):
+                    return MenuResult(True, "OK", "Party fully restored (HP, status, and PP).", st), fut
+                return MenuResult(False, "NOT_HEALER", "Dialogue ended without healing the party (not a healer).", st), fut
+            if st.in_battle:
+                return MenuResult(False, "BATTLE", "A battle interrupted the heal conversation.", st), fut
+            self.driver.bus.press_keys(["A"], hold_frames=4, release_frames=8)
+            self.driver.wait_for_input_drain(max_frames=18)
+            elapsed += 12
+        return MenuResult(False, "TIMEOUT", "Heal conversation did not restore the party in time.", st), fut
+
+
+class ShopFSM:
+    """RAM-verified Buy/Sell FSM working across all Marts, Celadon Dept Store, and Indigo Plateau."""
+
+    # FRLG BuyMenu text printers live in EWRAM sTextPrinters (32 slots x 0x24 bytes):
+    # +0x04 = windowId, +0x1B = active. The shop message box is window 2.
+    _SHOP_MSG_WINDOW = 2
+    _TP_STRIDE = 0x24
+    _TP_COUNT = 32
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    def _message_printing(self) -> bool:
+        """True while the shop message box is still printing text.
+
+        FRLG prints shop messages at the player's text speed and only then runs the
+        next step (quantity box / YES-NO menu / money deduction). Blind A-mashing
+        without this signal desyncs the whole purchase sequence.
+        """
+        try:
+            dec = self.driver.decoder
+            base = dec.symbols.addr("sTextPrinters")
+            if not base:
+                return False
+            raw = dec.bus.read_bytes(base, self._TP_STRIDE * self._TP_COUNT)
+        except Exception:
+            return False
+        for i in range(self._TP_COUNT):
+            off = i * self._TP_STRIDE
+            if raw[off + 0x1B] and raw[off + 0x04] == self._SHOP_MSG_WINDOW:
+                return True
+        return False
+
+    def _wait_print_started(self, max_frames: int = 90) -> bool:
+        for _ in range(max_frames):
+            if self._message_printing():
+                return True
+            _advance_frames(self.driver, 1)
+        return self._message_printing()
+
+    def _wait_print_idle(self, max_frames: int = 900, tap_a_every: int = 0) -> bool:
+        """Wait until the shop message finishes printing. Optional A taps only speed text up."""
+        for f in range(max_frames):
+            if not self._message_printing():
+                return True
+            if tap_a_every and f > 0 and f % tap_a_every == 0:
+                self.driver.bus.press_keys(
+                    ["A"],
+                    hold_frames=self.driver.config.tap_hold_frames,
+                    release_frames=self.driver.config.tap_release_frames,
+                )
+            _advance_frames(self.driver, 1)
+        return not self._message_printing()
+
+    def _ensure_item_list(self) -> GameStateV2:
+        """Cancel any leftover quantity box / purchase prompt back to the item list.
+
+        FRLG's shop message buffer is ambiguous when empty (it is cleared both on the
+        item list and while the quantity box is open), so an A press probes which
+        screen we are on: "Certainly..." means an item was just selected, while
+        "... you want N ..." means a quantity box was just confirmed.
+        """
+        if self._message_printing():
+            self._wait_print_idle(900)
+        st = self.driver.decoder.read_state()
+        d = (st.dialogue or "").strip().lower()
+        if "you want" in d or "okay" in d:
+            # YES/NO purchase prompt still open -> answer NO back to the item list.
+            self.driver.press_and_wait(["B"])
+            self._wait_print_idle(240)
+            _advance_frames(self.driver, 16)
+            return self.driver.decoder.read_state()
+        if "thank" in d or "carry" in d or "enough money" in d or "room" in d:
+            # Post-purchase / rejection message awaiting dismissal.
+            self.driver.press_and_wait(["A"])
+            _advance_frames(self.driver, 16)
+            return self.driver.decoder.read_state()
+        if d:
+            return st  # price/description text on screen -> already at the item list
+
+        # Empty dialogue: probe with A.
+        self.driver.press_and_wait(["A"])
+        if self._wait_print_started(120):
+            self._wait_print_idle(900)
+            st2 = self.driver.decoder.read_state()
+            d2 = (st2.dialogue or "").strip().lower()
+            if "you want" in d2 or "okay" in d2:
+                # A just confirmed the leftover quantity box -> NO on the prompt.
+                self.driver.press_and_wait(["B"])
+                self._wait_print_idle(240)
+                _advance_frames(self.driver, 16)
+                return self.driver.decoder.read_state()
+            if "certainly" in d2:
+                # We were on the item list and selected row 0; quantity box is open now.
+                self.driver.press_and_wait(["B"])
+                self._wait_print_idle(240)
+                _advance_frames(self.driver, 16)
+                return self.driver.decoder.read_state()
+            if "carry" in d2 or "enough" in d2 or "room" in d2:
+                self.driver.press_and_wait(["A"])
+                _advance_frames(self.driver, 16)
+                return self.driver.decoder.read_state()
+            return st2
+        return st
+
+    def open_buy_menu_facing_clerk(self) -> MenuResult:
+        """Talk to clerk and reliably advance greeting + [BUY / SELL / SEE YA!] into BUY_MENU."""
+        st = self.driver.decoder.read_state()
+        if st.ui_screen == "BUY_MENU":
+            return MenuResult(True, "OK", "Already in BUY_MENU.", st)
+        _, st = self.driver.tap_button("A", max_frames=45)
+        for _ in range(6):
+            if st.ui_screen == "BUY_MENU":
+                return MenuResult(True, "OK", "Opened BUY_MENU.", st)
+            if not st.field_locked and st.ui_screen == "OVERWORLD":
+                return MenuResult(False, "ABORTED", "Clerk dialogue ended without opening BUY_MENU.", st)
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BUY_MENU", max_frames=45)
+            if ok or st.ui_screen == "BUY_MENU":
+                return MenuResult(True, "OK", "Opened BUY_MENU.", st)
+        return MenuResult(st.ui_screen == "BUY_MENU", "OK" if st.ui_screen == "BUY_MENU" else "TIMEOUT", "Talked to clerk.", st)
+
+    def exit_shop(self) -> MenuResult:
+        """Exit BUY_MENU / shop greeting cleanly back to unlocked OVERWORLD."""
+        st = self.driver.decoder.read_state()
+        for _ in range(20):
+            if st.ui_screen == "OVERWORLD" and not st.field_locked:
+                return MenuResult(True, "OK", "Exited shop menu.", st)
+            # FRLG text boxes only react once printing finishes; wait out each print so
+            # every B press makes real progress instead of being eaten by a message.
+            self.driver.press_and_wait(["B"])
+            self._wait_print_idle(240)
+            _advance_frames(self.driver, 10)
+            st = self.driver.decoder.read_state()
+        ok = st.ui_screen == "OVERWORLD" and not st.field_locked
+        return MenuResult(ok, "OK" if ok else "TIMEOUT", "Exited shop menu." if ok else f"Shop exit ended on {st.ui_screen}.", st)
+
+    def buy_item(self, item_id: int, qty: int) -> MenuResult:
+        st = self.driver.decoder.read_state()
+        if st.ui_screen != "BUY_MENU":
+            return MenuResult(False, "FAILED", f"Expected BUY_MENU, got {st.ui_screen}.", st)
+        idx = next((i for i, (iid, _) in enumerate(st.shop_items) if iid == item_id), -1)
+        if idx < 0:
+            return MenuResult(False, "FAILED", f"item_id {item_id} not in live sShopData stock.", st)
+
+        qty = max(1, min(int(qty), 99))
+
+        # Normalize away any prompt left over from an interrupted earlier attempt.
+        st = self._ensure_item_list()
+        money_before = st.progression.money
+        qty_before = st.bag.item_qty(item_id)
+
+        # Steer item cursor deterministically: UP clamps at the top row, then DOWN idx.
+        for _ in range(len(st.shop_items) + 1):
+            _, st = self.driver.tap_button("UP", max_frames=18)
+        for _ in range(idx):
+            _, st = self.driver.tap_button("DOWN", max_frames=18)
+
+        # Select item -> "POKé BALL? Certainly. How many would you like?" prints, then the
+        # quantity box appears. Do NOT tap A while this message prints: A would confirm qty 1.
+        _, st = self.driver.tap_button("A", max_frames=24)
+        if not self._wait_print_started(90):
+            return MenuResult(False, "FAILED", f"Selecting item_id {item_id} did not open the quantity dialog.", st)
+        self._wait_print_idle(900)
+        _advance_frames(self.driver, 6)
+
+        # Quantity box is open (starts at 1): press UP (qty - 1) times, then A confirms.
+        for _ in range(qty - 1):
+            _, st = self.driver.tap_button("UP", max_frames=15)
+        _, st = self.driver.tap_button("A", max_frames=24)
+        if not self._wait_print_started(90):
+            return MenuResult(False, "FAILED", "Confirming quantity did not open the purchase prompt.", st)
+        # "..., and you want N. That will be $X. Okay?" prints; A may speed the text safely
+        # because once printing ends the next screen is the YES/NO prompt we want to accept.
+        self._wait_print_idle(900, tap_a_every=45)
+        self.driver.wait_for_input_drain(90)
+        _advance_frames(self.driver, 10)
+
+        # Confirm YES (a speed-up A may already have confirmed it).
+        confirmed = self._message_printing()
+        for _ in range(4):
+            if confirmed:
+                break
+            cur = self.driver.decoder.read_state()
+            if cur.progression.money < money_before or cur.bag.item_qty(item_id) > qty_before:
+                confirmed = True
+                break
+            self.driver.press_and_wait(["A"])
+            if self._wait_print_started(90):
+                confirmed = True
+                break
+        if not confirmed:
+            return MenuResult(False, "FAILED", "Purchase confirmation did not register on the YES/NO prompt.", self.driver.decoder.read_state())
+
+        # "Here you go! Thank you!" prints, then money is deducted and the game waits for A/B.
+        self._wait_print_idle(900, tap_a_every=45)
+        self.driver.wait_for_input_drain(90)
+        _advance_frames(self.driver, 10)
+
+        st = self.driver.decoder.read_state()
+        if st.bag.item_qty(item_id) > qty_before or st.progression.money < money_before:
+            bought = st.bag.item_qty(item_id) - qty_before
+            spent = money_before - st.progression.money
+            # Dismiss "Here you go!" screen and return cleanly to the item list.
+            _, st = self.driver.tap_button("A", max_frames=30)
+            _advance_frames(self.driver, 12)
+            st = self.driver.decoder.read_state()
+            return MenuResult(True, "OK", f"Bought item_id {item_id} x{bought} for ${spent}.", st)
+
+        detail = (st.dialogue or "").strip()
+        if detail:
+            # Clear the rejection message ("You can't carry any more..." / "You don't have enough money.")
+            self.driver.press_and_wait(["A"])
+            _advance_frames(self.driver, 12)
+        st = self.driver.decoder.read_state()
+        return MenuResult(False, "FAILED", f"Purchase did not complete (money={st.progression.money}, last_msg={detail[:60]!r}).", st)
+
+
+class PCStorageFSM:
+    """RAM-verified 14-box PC Storage FSM supporting deposit, withdraw, and swap."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    def _switch_to_box(self, target_box: int) -> MenuResult:
+        st = self.driver.decoder.read_state(read_all_pc_boxes=True)
+        for _ in range(15):
+            if st.current_pc_box == target_box:
+                return MenuResult(True, "OK", f"Aligned to PC Box {target_box}.", st)
+            btn = "R" if st.current_pc_box < target_box else "L"
+            prev_b = st.current_pc_box
+            _, st = self.driver.tap_button(btn, predicate=lambda s, pb=prev_b: s.current_pc_box != pb, max_frames=36)
+        return MenuResult(False, "TIMEOUT", f"Could not navigate to PC Box {target_box}.", st)
+
+    def deposit(self, party_slot: int) -> MenuResult:
+        st = self.driver.decoder.read_state(read_all_pc_boxes=True)
+        if st.ui_screen != "PC_STORAGE":
+            return MenuResult(False, "FAILED", f"Expected PC_STORAGE, got {st.ui_screen}.", st)
+        before_count = len(st.party)
+        if before_count <= 1:
+            return MenuResult(False, "FAILED", "Refusing to deposit last party Pokemon.", st)
+
+        # Navigate party column (1..6) and deposit
+        for _ in range(party_slot - 1):
+            _, st = self.driver.tap_button("DOWN", max_frames=18)
+        _, st = self.driver.tap_button("A", max_frames=24)
+        _, st = self.driver.tap_button("A", predicate=lambda s: len(s.party) < before_count, max_frames=60)
+        if len(st.party) < before_count:
+            return MenuResult(True, "OK", f"Deposited party slot {party_slot}.", st)
+        return MenuResult(False, "FAILED", "Party count unchanged after deposit attempt.", st)
+
+    def withdraw(self, box: int, box_slot: int) -> MenuResult:
+        st = self.driver.decoder.read_state(read_all_pc_boxes=True)
+        if st.ui_screen != "PC_STORAGE":
+            return MenuResult(False, "FAILED", f"Expected PC_STORAGE, got {st.ui_screen}.", st)
+        before_count = len(st.party)
+        if before_count >= 6:
+            return MenuResult(False, "FAILED", "Party already full (6/6).", st)
+
+        sw = self._switch_to_box(box)
+        if not sw.ok:
+            return sw
+        row, col = divmod(box_slot - 1, 6)
+        for _ in range(row):
+            _, st = self.driver.tap_button("DOWN", max_frames=18)
+        for _ in range(col):
+            _, st = self.driver.tap_button("RIGHT", max_frames=18)
+        _, st = self.driver.tap_button("A", max_frames=24)
+        _, st = self.driver.tap_button("A", predicate=lambda s: len(s.party) > before_count, max_frames=60)
+        if len(st.party) > before_count:
+            return MenuResult(True, "OK", f"Withdrew Box {box} slot {box_slot}.", st)
+        return MenuResult(False, "FAILED", "Party count unchanged after withdraw attempt.", st)
+
+
+_BATTLE_ACTION_SCREENS = ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET")
+_BATTLE_MENU_SCREENS = _BATTLE_ACTION_SCREENS + ("PARTY_MENU", "BAG_MENU", "OTHER_MENU", "SUMMARY_SCREEN")
+
+
+def _advance_frames(driver: FrameDriver, frames: int) -> None:
+    adv = getattr(driver, "_advance_one_frame", None)
+    for _ in range(max(0, frames)):
+        if callable(adv):
+            adv()
+
+
+def settle_screen(driver: FrameDriver, targets: Tuple[str, ...], max_frames: int = 90, confirm_frames: int = 3) -> GameStateV2:
+    """Wait until ui_screen is in `targets` and stays there for confirm_frames.
+
+    The RAM decoder derives the screen from a control-function pointer that briefly
+    passes through other values during menu transitions (e.g. BATTLE_TEXT pulses when
+    closing the move menu). Accepting a single frame hit mis-reads those transitions.
+    """
+    st = driver.decoder.read_state()
+    elapsed = 0
+    while elapsed < max_frames:
+        if st.ui_screen in targets:
+            ok = True
+            for _ in range(confirm_frames):
+                _advance_frames(driver, 1)
+                elapsed += 1
+                st = driver.decoder.read_state()
+                if st.ui_screen not in targets:
+                    ok = False
+                    break
+            if ok:
+                return st
+            continue
+        _advance_frames(driver, 1)
+        elapsed += 1
+        st = driver.decoder.read_state()
+    return st
+
+
+_MENU_SCREENS = ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OTHER_MENU", "SUMMARY_SCREEN")
+
+
+def unwind_to_battle_action(driver: FrameDriver, max_taps: int = 5) -> GameStateV2:
+    """Press B until the BATTLE_ACTION menu is confirmed showing (from move/target/bag/party menus).
+
+    B from the move menu pulses through BATTLE_TEXT for a few frames before landing on
+    BATTLE_ACTION, so each press is followed by a settle wait instead of trusting the first read.
+    """
+    st = driver.decoder.read_state()
+    for _ in range(max_taps):
+        if st.ui_screen == "BATTLE_ACTION":
+            return st
+        if st.ui_screen == "BATTLE_TEXT":
+            # Battle menus open/close with a slide animation; the decoder reports those
+            # frames as BATTLE_TEXT. Wait (never press A here!) for a menu to settle.
+            st = settle_screen(driver, ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"), max_frames=110)
+            if st.ui_screen == "BATTLE_ACTION":
+                return st
+            if st.ui_screen not in _MENU_SCREENS:
+                break
+            continue
+        if st.ui_screen in _MENU_SCREENS:
+            prev = st.ui_screen
+            driver.tap_button(
+                "B",
+                predicate=lambda s, p=prev: s.ui_screen != p,
+                max_frames=40,
+            )
+            st = settle_screen(driver, ("BATTLE_ACTION", "BATTLE_TEXT", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"), max_frames=110)
+            continue
+        break
+    return st
+
+
+class BattleInputFSM:
+    """RAM-verified battle menu steering (V8: every transition verified, every action unwound to BATTLE_ACTION first)."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+        self.party_fsm = PartyMenuFSM(driver)
+
+    def _advance(self, frames: int = 1) -> None:
+        adv = getattr(self.driver, "_advance_one_frame", None)
+        for _ in range(frames):
+            if callable(adv):
+                adv()
+            else:
+                self.driver.decoder.read_state()
+
+    def _settle_screen(self, targets: Tuple[str, ...], max_frames: int = 90, confirm_frames: int = 3) -> GameStateV2:
+        return settle_screen(self.driver, targets, max_frames=max_frames, confirm_frames=confirm_frames)
+
+    def _steer_2x2(self, cur: int, target: int, reader: Callable[[GameStateV2], int]) -> GameStateV2:
+        """Steer any Gen 3 2x2 battle cursor [0=TL, 1=TR, 2=BL, 3=BR] reading live RAM."""
+        st = self.driver.decoder.read_state()
+        for _ in range(6):
+            c = reader(st)
+            if c == target:
+                return st
+            cr, cc = divmod(int(c) % 4, 2)
+            tr, tc = divmod(int(target) % 4, 2)
+            if cc != tc:
+                btn = "RIGHT" if tc > cc else "LEFT"
+            else:
+                btn = "DOWN" if tr > cr else "UP"
+            _, st = self.driver.tap_button(btn, predicate=lambda s, p=c: reader(s) != p, max_frames=24)
+        return st
+
+    def ensure_action_menu(self) -> GameStateV2:
+        st = self.driver.decoder.read_state()
+        if st.ui_screen == "BATTLE_TEXT":
+            # Could be a menu slide animation: wait for it to settle before touching A/B.
+            st = self._settle_screen(("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"), max_frames=110)
+            if st.ui_screen == "BATTLE_TEXT":
+                # Genuine battle narration: advance with A until a menu appears.
+                st = self._drain_battle_text_to_menu(max_taps=12)
+                st = self._settle_screen(("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"), max_frames=110)
+                if st.ui_screen == "BATTLE_TEXT":
+                    return st
+        if st.ui_screen in ("BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OTHER_MENU"):
+            st = unwind_to_battle_action(self.driver)
+        return st
+
+    def _drain_battle_text_to_menu(self, max_taps: int = 10) -> GameStateV2:
+        """Advance non-choice battle narration (appear/intro/exp/…, or START) back to a menu."""
+        st = self.driver.decoder.read_state()
+        for _ in range(max_taps):
+            if st.ui_screen in ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"):
+                return st
+            if st.ui_screen == "BATTLE_TEXT":
+                _, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "BATTLE_TEXT", max_frames=30)
+            else:
+                break
+        return st
+
+    def _open_party_menu(self) -> MenuResult:
+        st = self.ensure_action_menu()
+        if st.ui_screen != "BATTLE_ACTION":
+            return MenuResult(False, "FAILED", f"Expected BATTLE_ACTION, got {st.ui_screen}.", st)
+        st = self._steer_2x2(
+            st.battle.action_cursor if st.battle else 0,
+            2,  # POKEMON = bottom-left
+            lambda s: s.battle.action_cursor if s.battle else 0,
+        )
+        _, st = self.driver.tap_button("A", max_frames=24)
+        # Opening the battle party menu runs a callback transition first (BattleMainCB2 +
+        # OpenPartyMenuToChooseMon -> CB2_InitPartyMenu -> CB2_UpdatePartyMenu) that decodes
+        # as BATTLE_TEXT for ~20 frames. BATTLE_TEXT is NOT a final answer here: accepting it
+        # reported failure mid-open and then the next blind A landed inside the party menu
+        # (opened the SHIFT submenu on slot 1), looping switch attempts forever.
+        st = self._settle_screen(("PARTY_MENU",), max_frames=90)
+        if st.ui_screen != "PARTY_MENU":
+            return MenuResult(False, "FAILED", f"Pressing A on POKEMON did not open PARTY_MENU (now {st.ui_screen}).", st)
+        return MenuResult(True, "OK", "Opened battle PARTY_MENU.", st)
+
+    @staticmethod
+    def _battle_display_order(st: GameStateV2) -> List[int]:
+        """Original party slots in the in-battle party-menu VISUAL order.
+
+        The in-battle party menu displays gPlayerParty in raw order (slot1..6), and the
+        game swaps gPlayerParty entries on each switch so the deployed mon moves to the
+        top. Live forced-switch evidence: raw [Mankey FNT, Wartortle, Rattata, Spearow]
+        with target Rattata slot3 selected raw slot2 when a healthy-first mapping was
+        used; direct raw order selected the right mon. `gPartyMenu.slotId` is just the
+        0-based visual row index matching that list.
+        """
+        return [p.slot for p in st.party]
+
+    def execute_switch(self, target_party_slot: int, expected_mon: Optional[OwnPokemon] = None) -> MenuResult:
+        """Switch to a bench Pokemon: verified open -> verified cursor -> verified confirm -> verified exit."""
+        st = self.driver.decoder.read_state()
+        if not st.in_battle:
+            return MenuResult(False, "FAILED", "Not in battle.", st)
+
+        # Resolve the target against the live (in-battle reordered) party list.
+        tgt: Optional[OwnPokemon] = None
+        if expected_mon is not None:
+            tgt = next((p for p in st.party if p.pid == expected_mon.pid), None)
+            if tgt is None:
+                tgt = next(
+                    (
+                        p for p in st.party
+                        if p.species_id == expected_mon.species_id
+                        and p.level == expected_mon.level
+                        and p.hp == expected_mon.hp
+                        and p.nickname == expected_mon.nickname
+                    ),
+                    None,
+                )
+        if tgt is None and 1 <= target_party_slot <= len(st.party):
+            tgt = st.party[target_party_slot - 1]
+        if tgt is None:
+            return MenuResult(False, "FAILED", f"Target party slot {target_party_slot} not found.", st)
+        if tgt.is_egg or tgt.hp <= 0:
+            return MenuResult(False, "FAILED", f"Target slot {tgt.slot} ({tgt.species}) cannot battle.", st)
+        active_slots = list(st.battle.active_own_slots) if st.battle else []
+        if tgt.slot in active_slots:
+            return MenuResult(False, "FAILED", f"Target slot {tgt.slot} ({tgt.species}) is already active.", st)
+
+        # V15: before opening/navigating, close an already-open "Do what with this PKMN?"
+        # context overlay (it decodes as PARTY_MENU and blocks slot cursor movement).
+        if st.ui_screen == "PARTY_MENU" and self.party_fsm._party_context_menu_open(st):
+            _, st = self.driver.tap_button(
+                "B",
+                predicate=lambda s: s.ui_screen != "PARTY_MENU" or "do what with this" not in str(getattr(s, "dialogue", "") or "").lower(),
+                max_frames=24,
+            )
+        if st.ui_screen == "PARTY_MENU":
+            opened_ok = True
+        else:
+            opened = self._open_party_menu()
+            if not opened.ok:
+                return opened
+            st = opened.state
+            opened_ok = bool(opened.ok)
+        if not opened_ok:
+            return MenuResult(False, "FAILED", f"Could not open PARTY_MENU (now {st.ui_screen}).", st)
+
+        order = self._battle_display_order(st)
+        try:
+            visual_slot = order.index(tgt.slot) + 1
+        except ValueError:
+            visual_slot = tgt.slot
+        nav = self.party_fsm.navigate_to_slot(visual_slot)
+        if not nav.ok:
+            # Close a lingering context overlay so the next attempt starts cleanly; in a
+            # forced-switch menu B only closes the overlay and cannot cancel the menu.
+            if nav.state.ui_screen == "PARTY_MENU" and self.party_fsm._party_context_menu_open(nav.state):
+                _, st_closed = self.driver.tap_button("B", max_frames=20)
+                nav = MenuResult(False, nav.status, nav.detail, st_closed)
+            else:
+                st = unwind_to_battle_action(self.driver)
+                return MenuResult(False, nav.status, nav.detail, st)
+            return MenuResult(False, nav.status, nav.detail, nav.state)
+        st = nav.state
+
+        # Select the Pokemon. V15: FRLG opens the "Do what with this PKMN?" SHIFT/SEND OUT
+        # submenu with a short open animation; pressing the confirm A too early dropped it
+        # and left the overlay open ("Could not confirm switch...", next attempt stuck at 1).
+        _, st = self.driver.tap_button("A", max_frames=30)
+        _trace = [f"nav={nav.detail[:30]} slot={st.party_menu_slot} type={st.party_menu_type} dlg={str(st.dialogue)[:24]!r}"]
+        for _attempt in range(3):
+            st = self.driver.decoder.read_state()
+            if st.ui_screen != "PARTY_MENU":
+                _trace.append(f"iter{_attempt}:left={st.ui_screen}")
+                break
+            # Let the context menu finish opening before sending the confirm A.
+            for _ in range(24):
+                self.driver._advance_one_frame()
+            st = self.driver.decoder.read_state()
+            if st.ui_screen != "PARTY_MENU":
+                _trace.append(f"iter{_attempt}:left_wait={st.ui_screen}")
+                break
+            _, st = self.driver.tap_button("A", max_frames=24)
+            _trace.append(
+                f"iter{_attempt}:afterA ui={st.ui_screen} slot={st.party_menu_slot} "
+                f"type={st.party_menu_type} dlg={str(st.dialogue)[:20]!r}"
+            )
+            # A battle Summary screen opened by mistake (cursor on SUMMARY): back out cleanly.
+            if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
+                _, st = self.driver.tap_button("B", max_frames=30)
+                _trace.append(f"iter{_attempt}:backed_ui={st.ui_screen}")
+                if st.ui_screen != "PARTY_MENU":
+                    break
+            st = self._settle_screen(
+                ("BATTLE_TEXT", "BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "OVERWORLD", "PARTY_MENU"),
+                max_frames=90,
+            )
+            if st.ui_screen != "PARTY_MENU":
+                break
+        if st.ui_screen == "PARTY_MENU":
+            # Close any residual submenu overlay so the next action is not stuck on it.
+            if self.party_fsm._party_context_menu_open(st):
+                _, st = self.driver.tap_button("B", max_frames=20)
+            return MenuResult(False, "FAILED", f"Could not confirm switch to slot {tgt.slot} ({tgt.species}). [{' | '.join(_trace)}]"[:300], st)
+        return MenuResult(True, "OK", f"Switch to slot {tgt.slot} ({tgt.species}) requested.", st)
+
+    def execute_move(self, slot: int, target_index: int = 0) -> MenuResult:
+        """Select the move. Can start from BATTLE_ACTION OR directly from BATTLE_MOVE/BATTLE_TARGET."""
+        last_detail = ""
+        for _attempt in range(3):
+            st = self.driver.decoder.read_state()
+            if st.ui_screen == "BATTLE_TEXT":
+                # menu slide animation vs narration: wait first, only press A if it persists
+                st = self._settle_screen(("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"), max_frames=110)
+                if st.ui_screen == "BATTLE_TEXT":
+                    st = self._drain_battle_text_to_menu(max_taps=12)
+                    st = self._settle_screen(("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "PARTY_MENU", "BAG_MENU", "OVERWORLD"), max_frames=110)
+            if st.ui_screen in ("PARTY_MENU", "BAG_MENU", "OTHER_MENU") or st.ui_screen in ("BATTLE_ACTION",):
+                if st.ui_screen != "BATTLE_ACTION":
+                    st = unwind_to_battle_action(self.driver)
+                if st.ui_screen == "BATTLE_ACTION":
+                    st = self._steer_2x2(
+                        st.battle.action_cursor if st.battle else 0,
+                        0,  # FIGHT
+                        lambda s: s.battle.action_cursor if s.battle else 0,
+                    )
+                    _, st = self.driver.tap_button("A", max_frames=24)
+                    st = self._settle_screen(("BATTLE_MOVE", "BATTLE_TARGET", "BATTLE_TEXT", "BATTLE_ACTION"), max_frames=110)
+                    if st.ui_screen == "BATTLE_TEXT":
+                        # could be the move menu still sliding in, or narration
+                        st = self._settle_screen(("BATTLE_MOVE", "BATTLE_TARGET", "BATTLE_ACTION"), max_frames=110)
+                    if st.ui_screen == "BATTLE_TEXT":
+                        last_detail = "FIGHT opened narration instead of BATTLE_MOVE."
+                        continue
+                    if st.ui_screen == "BATTLE_ACTION":
+                        last_detail = "FIGHT press did not open the move menu."
+                        continue
+
+            # Now expect BATTLE_MOVE (or BATTLE_TARGET for double battles)
+            if st.ui_screen == "BATTLE_TARGET":
+                return self._confirm_move_menu(st, slot, target_index)
+            if st.ui_screen != "BATTLE_MOVE":
+                last_detail = f"Expected BATTLE_MOVE, got {st.ui_screen}."
+                continue
+
+            target_move_idx = slot - 1
+            st = self._steer_2x2(
+                st.battle.move_cursor if st.battle else 0,
+                target_move_idx,
+                lambda s: s.battle.move_cursor if s.battle else 0,
+            )
+            _, st = self.driver.tap_button("A", max_frames=24)
+            st = self._settle_screen(("BATTLE_TARGET", "BATTLE_TEXT", "BATTLE_MOVE", "BATTLE_ACTION"), max_frames=110)
+            if st.ui_screen == "BATTLE_TEXT":
+                return MenuResult(True, "OK", f"Executed move slot {slot}.", st)
+            if st.ui_screen == "BATTLE_TARGET":
+                for _ in range(max(0, int(target_index))):
+                    _, st = self.driver.tap_button("RIGHT", max_frames=18)
+                _, st = self.driver.tap_button("A", max_frames=24)
+                st = self._settle_screen(("BATTLE_TEXT", "BATTLE_ACTION", "BATTLE_MOVE"), max_frames=110)
+                if st.ui_screen == "BATTLE_TARGET":
+                    return MenuResult(False, "FAILED", "Double Battle target confirm failed.", st)
+                return MenuResult(True, "OK", f"Executed move slot {slot} on target {target_index + 1}.", st)
+            if st.ui_screen == "BATTLE_MOVE":
+                # the menu is still up: our A press was eaten by the slide animation; retry
+                last_detail = f"Move menu still open after selecting slot {slot}."
+                continue
+            if st.ui_screen == "BATTLE_ACTION":
+                last_detail = "Move selection fell back to BATTLE_ACTION."
+                continue
+            return MenuResult(True, "OK", f"Executed move slot {slot}.", st)
+        return MenuResult(False, "FAILED", last_detail or f"Could not execute move slot {slot}.", self.driver.decoder.read_state())
+
+    def _confirm_move_menu(self, st: GameStateV2, slot: int, target_index: int) -> MenuResult:
+        """Already in BATTLE_TARGET: confirm the target."""
+        for _ in range(max(0, int(target_index))):
+            _, st = self.driver.tap_button("RIGHT", max_frames=18)
+        _, st = self.driver.tap_button("A", max_frames=24)
+        st = self._settle_screen(("BATTLE_TEXT", "BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET"), max_frames=110)
+        if st.ui_screen == "BATTLE_TARGET":
+            return MenuResult(False, "FAILED", "Double Battle target confirm failed.", st)
+        return MenuResult(True, "OK", f"Executed move slot {slot} on target {target_index + 1}.", st)
+
+    def execute_struggle(self) -> MenuResult:
+        """Select FIGHT when all moves have 0 PP / disabled (triggers Struggle automatically in Gen 3)."""
+        st = self.ensure_action_menu()
+        if st.ui_screen != "BATTLE_ACTION":
+            return MenuResult(False, "FAILED", f"Expected BATTLE_ACTION for Struggle, got {st.ui_screen}.", st)
+        st = self._steer_2x2(
+            st.battle.action_cursor if st.battle else 0,
+            0,
+            lambda s: s.battle.action_cursor if s.battle else 0,
+        )
+        _, st = self.driver.tap_button("A", max_frames=24)
+        st = self._settle_screen(("BATTLE_TEXT", "OVERWORLD", "BATTLE_ACTION"), max_frames=60)
+        ok = st.ui_screen in ("BATTLE_TEXT", "OVERWORLD")
+        return MenuResult(ok, "OK" if ok else "FAILED", "Executed Struggle via FIGHT." if ok else "Struggle failed.", st)
+
+    def execute_run(self) -> MenuResult:
+        st = self.ensure_action_menu()
+        if st.ui_screen == "BATTLE_TEXT":
+            st = self._drain_battle_text_to_menu()
+        if st.ui_screen != "BATTLE_ACTION":
+            return MenuResult(False, "FAILED", f"Expected BATTLE_ACTION for Run, got {st.ui_screen}.", st)
+        st = self._steer_2x2(
+            st.battle.action_cursor if st.battle else 0,
+            3,  # RUN = bottom-right
+            lambda s: s.battle.action_cursor if s.battle else 0,
+        )
+        _, st = self.driver.tap_button("A", max_frames=24)
+        st = self._settle_screen(("BATTLE_TEXT", "BATTLE_ACTION", "OVERWORLD"), max_frames=60)
+        ok = st.ui_screen != "BATTLE_ACTION"
+        return MenuResult(ok, "OK" if ok else "FAILED", "Selected RUN." if ok else "RUN failed.", st)
+
+    def execute_safari(self, action: str) -> MenuResult:
+        """Exact Safari Zone 2x2 menu: [0=BALL, 1=BAIT, 2=ROCK, 3=RUN]."""
+        idx_map = {"ball": 0, "bait": 1, "rock": 2, "run": 3}
+        target = idx_map.get(action.lower())
+        if target is None:
+            return MenuResult(False, "FAILED", f"Unknown Safari action '{action}'.", self.driver.decoder.read_state())
+        st = self.ensure_action_menu()
+        if st.ui_screen != "BATTLE_ACTION":
+            return MenuResult(False, "FAILED", f"Expected BATTLE_ACTION in Safari, got {st.ui_screen}.", st)
+        st = self._steer_2x2(
+            st.battle.action_cursor if st.battle else 0,
+            target,
+            lambda s: s.battle.action_cursor if s.battle else 0,
+        )
+        _, st = self.driver.tap_button("A", max_frames=24)
+        st = self._settle_screen(("BATTLE_TEXT", "BATTLE_ACTION", "OVERWORLD"), max_frames=60)
+        ok = st.ui_screen != "BATTLE_ACTION"
+        return MenuResult(ok, "OK" if ok else "FAILED", f"Executed Safari {action}.", st)
+
+
+class NamingFSM:
+    """Enters any freely LLM-chosen name onto the exact Gen 3 FRLG naming keyboard."""
+
+    def __init__(self, driver: FrameDriver) -> None:
+        self.driver = driver
+
+    @staticmethod
+    def locate_char(ch: str) -> Optional[Tuple[int, int, int]]:
+        """Return (page, row, col) where page 0=UPPER, 1=LOWER, 2=OTHERS."""
+        for page, grid in enumerate((NAMING_GRID_UPPER, NAMING_GRID_LOWER, NAMING_GRID_OTHERS)):
+            for r, line in enumerate(grid):
+                c = line.find(ch)
+                if c != -1:
+                    return (page, r, c)
+        return None
+
+    def enter_name(self, name: str) -> MenuResult:
+        st = self.driver.decoder.read_state()
+        if st.ui_screen != "NAMING":
+            return MenuResult(False, "FAILED", f"Expected NAMING screen, got {st.ui_screen}.", st)
+
+        cur_page, cur_r, cur_c = 0, 0, 0
+        for ch in name:
+            loc = self.locate_char(ch)
+            if loc is None:
+                continue
+            target_page, tr, tc = loc
+            while cur_page != target_page:
+                _, st = self.driver.tap_button("SELECT", max_frames=20)
+                cur_page = (cur_page + 1) % 3
+            while cur_r != tr:
+                _, st = self.driver.tap_button("DOWN" if tr > cur_r else "UP", max_frames=12)
+                cur_r += 1 if tr > cur_r else -1
+            while cur_c != tc:
+                _, st = self.driver.tap_button("RIGHT" if tc > cur_c else "LEFT", max_frames=12)
+                cur_c += 1 if tc > cur_c else -1
+            _, st = self.driver.tap_button("A", max_frames=16)
+
+        # START jumps directly to OK, then A confirms
+        _, st = self.driver.tap_button("START", max_frames=24)
+        ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=90)
+        return MenuResult(ok, "OK" if ok else "TIMEOUT", f"Entered name '{name}'.", st)

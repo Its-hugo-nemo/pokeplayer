@@ -1,0 +1,819 @@
+"""V9 deterministic skills.
+
+Every skill is a resumable step function over the live state.  Skills never
+change the plan or write each other's state; they return a structured outcome.
+The runner is the only writer and the loop guard bounds every skill.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..contracts import GameStateV2
+from .ledger import ProgressLedger
+from .loopguard import LoopGuard
+from .planner import Task, party_needs_healing
+from .world import DIRS, World, WorldMap
+from .battle_policy import choose_battle_action
+
+
+@dataclass
+class SkillOutcome:
+    status: str  # running | done | blocked | failed
+    detail: str = ""
+    action_key: str = ""
+    progress: bool = False
+    state: Optional[GameStateV2] = None
+    done: bool = False
+
+
+class SkillContext:
+    """Per-run dependencies.  Menu FSMs are created lazily on first use."""
+
+    def __init__(self, driver: Any, world: World, rom_ref: Any = None,
+                 guard: Optional[LoopGuard] = None) -> None:
+        self.driver = driver
+        self.world = world
+        self.rom_ref = rom_ref
+        self.guard = guard
+        self.state: Optional[GameStateV2] = None
+        self.ledger: Optional[ProgressLedger] = None
+        self._fsms: Dict[str, Any] = {}
+
+    def fsm(self, name: str) -> Any:
+        if name not in self._fsms:
+            from .. import menu_fsms as mf
+            cls = {
+                "battle": mf.BattleInputFSM,
+                "bag": mf.BagMenuFSM,
+                "heal": mf.HealPartyFSM,
+                "shop": mf.ShopFSM,
+                "party": mf.PartyMenuFSM,
+                "move_learn": mf.MoveLearnFSM,
+                "naming": mf.NamingFSM,
+                "pc": mf.PCStorageFSM,
+            }[name]
+            self._fsms[name] = cls(self.driver)
+        return self._fsms[name]
+
+
+def _dir_between(a: Tuple[int, int], b: Tuple[int, int]) -> str:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    for d, (vx, vy) in DIRS.items():
+        if (vx, vy) == (dx, dy):
+            return d
+    raise ValueError(f"not adjacent: {a} -> {b}")
+
+
+def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8) -> Tuple[str, int, int, str]:
+    """Walk up to ``limit`` tiles.  Returns (status, moved, new_tiles, detail)."""
+    from ..semantic_atlas import PathStep
+    moved = 0
+    for tile in tiles[:limit]:
+        st = ctx.state
+        assert st is not None
+        if st.in_battle:
+            return "battle", moved, 0, "battle started"
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return "interrupt", moved, 0, f"interrupted on {st.ui_screen}"
+        cur = (st.x, st.y)
+        direction = _dir_between(cur, tile)
+        res = ctx.driver.walk_step(PathStep(direction, tile))
+        ctx.state = res.state
+        st = res.state
+        if res.reason == "BATTLE_STARTED":
+            return "battle", moved, 0, "battle started while walking"
+        if res.reason == "MAP_CHANGED":
+            return "map_changed", moved + res.steps_completed, res.steps_completed, f"warped to {st.map_name}"
+        if res.reason == "FIELD_LOCKED":
+            return "interrupt", moved, 0, f"field locked at {tile}"
+        if res.reason in ("BLOCKED", "TIMEOUT") or (st.x, st.y) != tile:
+            return "blocked", moved, 0, f"blocked walking {direction} to {tile} at ({st.x},{st.y})"
+        moved += 1
+    return "ok", moved, 0, f"walked {moved} tile(s)"
+
+
+class NavigateSkill:
+    name = "navigate"
+    max_steps_budget = 600
+
+    def __init__(self, target_map: str, target_xy: Optional[Tuple[int, int]] = None,
+                 max_tiles_per_step: int = 8) -> None:
+        self.target_map = target_map
+        self.target_xy = target_xy
+        self.max_tiles_per_step = max_tiles_per_step
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if not st.in_game:
+            return SkillOutcome("blocked", "not in game", "nav:wait")
+        if st.in_battle:
+            return SkillOutcome("running", "battle interrupts navigation", f"nav:battle:{st.frame}", progress=True)
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", f"nav:ui:{st.ui_screen}")
+
+        world = ctx.world
+        cur_map = st.map_name
+        if world.map(cur_map) is None:
+            return SkillOutcome("failed", f"unknown map {cur_map!r} in static world", "nav:unknown")
+
+        if cur_map == self.target_map:
+            if self.target_xy is None or (st.x, st.y) == self.target_xy:
+                return SkillOutcome("done", f"arrived at {cur_map}", "nav:arrived", done=True)
+            path = world.find_tile_path(cur_map, (st.x, st.y), self.target_xy,
+                                        allow_goal_blocked=False, avoid_warps=True)
+            if path is None:
+                return SkillOutcome("failed", f"no local path to {self.target_xy} on {cur_map}", "nav:nopath")
+            return self._walk(ctx, path, f"walking to {self.target_xy}")
+
+        route = world.find_map_route(cur_map, self.target_map)
+        if not route:
+            return SkillOutcome("failed", f"no static route {cur_map} -> {self.target_map}", "nav:noroute")
+        edge = route[0]
+        if edge.kind == "border":
+            exits = world.border_exits(cur_map, edge.direction)
+            if not exits:
+                return SkillOutcome("failed", f"no passable {edge.direction} border on {cur_map}", "nav:noexit")
+            best = self._nearest_exit(world, cur_map, (st.x, st.y), exits)
+            if best is None:
+                return SkillOutcome("failed", f"no path to {edge.direction} border tile on {cur_map}", "nav:noexitpath")
+            path, exit_xy = best
+            if path:
+                out = self._walk(ctx, path, f"walking to {edge.direction} exit {exit_xy}")
+                if out.status != "done":
+                    return out
+                st = ctx.state
+                assert st is not None
+                if (st.x, st.y) != exit_xy:
+                    return SkillOutcome("running", f"approaching exit {exit_xy}", f"nav:border:{cur_map}:{st.x}:{st.y}", progress=True, state=st)
+            dx, dy = DIRS[edge.direction]
+            from ..semantic_atlas import PathStep
+            res = ctx.driver.walk_step(PathStep(edge.direction, (exit_xy[0] + dx, exit_xy[1] + dy)))
+            ctx.state = res.state
+            st2 = res.state
+            if (st2.map_group, st2.map_num) != (st.map_group, st.map_num) or st2.map_name != cur_map:
+                prog = st2.map_name == self.target_map
+                return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                                    f"crossed {edge.direction} -> {st2.map_name}",
+                                    f"nav:cross:{cur_map}:{edge.direction}", progress=True, state=st2,
+                                    done=prog and self.target_xy is None)
+            if res.reason == "BATTLE_STARTED" or st2.in_battle:
+                return SkillOutcome("running", "battle started on border", "nav:borderbattle", progress=True, state=st2)
+            return SkillOutcome("failed", f"border {edge.direction} blocked at {exit_xy} (reason {res.reason})",
+                                f"nav:borderblocked:{cur_map}:{edge.direction}")
+
+        if edge.kind == "warp":
+            warp_xy = edge.warp_xy
+            assert warp_xy is not None
+            m = world.map(cur_map)
+            assert m is not None
+            if (st.x, st.y) == warp_xy:
+                return self._trigger_warp(ctx, cur_map, warp_xy)
+            warp_walkable = m.walkable(warp_xy[0], warp_xy[1])
+            facing: Optional[str] = None
+            if warp_walkable:
+                path = world.find_tile_path(cur_map, (st.x, st.y), warp_xy,
+                                            allow_goal_blocked=True, avoid_warps=True)
+            else:
+                adj = world.path_to_adjacent(cur_map, (st.x, st.y), warp_xy, avoid_warps=True,
+                                             allow_distance_2=False)
+                path = adj[0] if adj is not None else None
+                facing = adj[1] if adj is not None else None
+            if path is None:
+                return SkillOutcome("failed", f"warp {warp_xy} unreachable on {cur_map}", "nav:warpnopath")
+            if path:
+                out = self._walk(ctx, path, f"walking to warp {warp_xy} on {cur_map}")
+                st2 = ctx.state
+                assert st2 is not None
+                if st2.map_name != cur_map:
+                    prog = st2.map_name == self.target_map
+                    return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                                        f"warp {warp_xy} -> {st2.map_name}", f"nav:warp:{cur_map}:{warp_xy}",
+                                        progress=True, state=st2, done=prog and self.target_xy is None)
+                if out.status == "failed":
+                    return out
+                if (st2.x, st2.y) != path[-1]:
+                    return out
+                st = st2
+                if warp_walkable and (st.x, st.y) == warp_xy:
+                    return self._trigger_warp(ctx, cur_map, warp_xy)
+            if not warp_walkable:
+                if facing and st.facing != facing:
+                    _, s2 = ctx.driver.press_and_wait([facing], hold_frames=10, release_frames=6, max_frames=24)
+                    ctx.state = s2
+                    st = s2
+                    if st.map_name != cur_map:
+                        prog = st.map_name == self.target_map
+                        return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                                            f"warp {warp_xy} -> {st.map_name}", f"nav:warp:{cur_map}:{warp_xy}",
+                                            progress=True, state=st, done=prog and self.target_xy is None)
+                # Step/press into the blocked door tile facing it.
+                if facing:
+                    from ..semantic_atlas import PathStep
+                    res = ctx.driver.walk_step(PathStep(facing, warp_xy))
+                    ctx.state = res.state
+                    st = res.state
+                    if st.map_name != cur_map:
+                        prog = st.map_name == self.target_map
+                        return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                                            f"warp {warp_xy} -> {st.map_name}", f"nav:warp:{cur_map}:{warp_xy}",
+                                            progress=True, state=st, done=prog and self.target_xy is None)
+                return self._trigger_warp(ctx, cur_map, warp_xy)
+            return SkillOutcome("running", f"approaching warp {warp_xy}", f"nav:warp:{cur_map}:{st.x}:{st.y}",
+                                progress=True, state=st)
+        return SkillOutcome("failed", f"unsupported map edge {edge.kind}", "nav:badedge")
+
+    def _nearest_exit(self, world: World, map_name: str, start: Tuple[int, int],
+                      exits: List[Tuple[int, int]]) -> Optional[Tuple[List[Tuple[int, int]], Tuple[int, int]]]:
+        best: Optional[Tuple[int, List[Tuple[int, int]], Tuple[int, int]]] = None
+        for ex in exits:
+            p = world.find_tile_path(map_name, start, ex)
+            if p is None:
+                continue
+            if best is None or len(p) < best[0]:
+                best = (len(p), p, ex)
+        if best is None:
+            return None
+        return best[1], best[2]
+
+    def _walk(self, ctx: SkillContext, path: List[Tuple[int, int]], label: str) -> SkillOutcome:
+        st0 = ctx.state
+        assert st0 is not None
+        start_pos = (st0.x, st0.y)
+        start_map = st0.map_name
+        status, moved, _tiles, detail = _walk_tiles(ctx, path, limit=self.max_tiles_per_step)
+        st = ctx.state
+        assert st is not None
+        rented = (st.map_name != start_map) or (st.x, st.y) != start_pos
+        key = f"nav:{start_map}:{start_pos[0]}:{start_pos[1]}:{path[-1] if path else start_pos}"
+        if status == "blocked":
+            return SkillOutcome("failed", detail, key, progress=False, state=st)
+        if status == "interrupt":
+            return SkillOutcome("running", detail, key, progress=rented, state=st)
+        if status in ("battle", "map_changed"):
+            return SkillOutcome("running", detail, key, progress=True, state=st)
+        # ok: either finished path or more to walk.
+        last = path[-1] if path else start_pos
+        if (st.x, st.y) == last:
+            if self.target_map == st.map_name and (self.target_xy is None or (st.x, st.y) == self.target_xy):
+                return SkillOutcome("done", f"arrived at {st.map_name}", key, progress=rented, done=True, state=st)
+            return SkillOutcome("running", f"{label}: at {last}", key, progress=rented, state=st)
+        return SkillOutcome("running", f"{label}: {moved} tile(s)", key, progress=rented, state=st)
+
+    def _trigger_warp(self, ctx: SkillContext, cur_map: str, warp_xy: Tuple[int, int]) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        before = (st.map_group, st.map_num)
+        # Try facing directions into the tile, then A; settle warps.
+        ok, st2 = ctx.driver.wait_until(
+            lambda s: (s.map_group, s.map_num) != before or s.in_battle,
+            max_frames=30,
+        )
+        if (st2.map_group, st2.map_num) != before:
+            ctx.state = st2
+            prog = st2.map_name == self.target_map
+            return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                                f"warped to {st2.map_name}", f"nav:warp:{cur_map}:{warp_xy}", progress=True,
+                                state=st2, done=prog and self.target_xy is None)
+        if st2.in_battle:
+            ctx.state = st2
+            return SkillOutcome("running", "battle started at warp", "nav:warpbattle", progress=True, state=st2)
+        for btn in ("A", "UP"):
+            _, st3 = ctx.driver.tap_button(btn, max_frames=45)
+            if (st3.map_group, st3.map_num) != before:
+                ctx.state = st3
+                prog = st3.map_name == self.target_map
+                return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                                    f"warped to {st3.map_name}",
+                                    f"nav:warp:{cur_map}:{warp_xy}", progress=True, state=st3,
+                                    done=prog and self.target_xy is None)
+            if st3.in_battle:
+                ctx.state = st3
+                return SkillOutcome("running", "battle started at warp", "nav:warpbattle", progress=True, state=st3)
+        return SkillOutcome("failed", f"warp at {warp_xy} did not transition", f"nav:warpfail:{cur_map}:{warp_xy}")
+
+
+class BattleSkill:
+    name = "battle"
+    max_steps_budget = 400
+
+    def __init__(self, intent: str = "fight", catch_species_id: Optional[int] = None,
+                 allow_run: bool = False) -> None:
+        self.intent = intent
+        self.catch_species_id = catch_species_id
+        self.allow_run = allow_run
+        self.switches = 0
+        self.heal_fail = 0
+        self.turns = 0
+        self._last_heal_hp: Optional[int] = None
+        self._steps = 0
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if not st.in_battle or st.battle is None:
+            return SkillOutcome("done", "battle over", "battle:over", progress=True, done=True)
+        self._steps += 1
+        screen = st.ui_screen
+        if screen in ("MOVE_LEARN_PROMPT", "MOVE_LEARN"):
+            try:
+                res = ctx.fsm("move_learn").decide("skip", None)
+            except Exception as exc:
+                return SkillOutcome("failed", f"move-learn skip failed: {exc}", f"battle:movelearn:{screen}")
+            ctx.state = res.state
+            return SkillOutcome("running", res.detail, f"battle:movelearn:{res.ok}", progress=res.ok, state=res.state)
+        if screen == "NAMING":
+            return SkillOutcome("running", "naming screen (runner handles)", "battle:naming")
+
+        adv: Dict[str, Any] = {}
+        if ctx.rom_ref is not None:
+            try:
+                from ..battle_advisor import FairPlayBattleAdvisor
+                adv = FairPlayBattleAdvisor(ctx.rom_ref).build_advisory(st)
+            except Exception:
+                adv = {}
+
+        # Decide intent for wild encounters: catch shiny/new/unowned species, flee others.
+        intent = self.intent
+        enemy = st.battle.visible_enemies[0] if st.battle.visible_enemies else None
+        wild = st.battle.battle_type == "WILD"
+        enemy_species = int(getattr(enemy, "species_id", 0) or 0) if enemy is not None else 0
+        ledger = ctx.ledger
+        balls = sum(b.qty for b in st.bag.poke_balls)
+        has_balls = balls > 0
+        party_room = len([p for p in st.party if not getattr(p, "is_egg", False)]) < 6
+        owned = ledger.owned_species if ledger is not None else set()
+        if wild and enemy is not None:
+            if self.catch_species_id not in (None, 0) and enemy_species == int(self.catch_species_id):
+                intent = "catch"
+            elif enemy_species and enemy_species not in owned and has_balls and party_room:
+                intent = "catch"          # new species discovered: catch it
+            elif self.intent == "catch" and enemy_species in owned:
+                intent = "flee" if self.allow_run else "fight"
+            elif self.intent == "flee":
+                intent = "flee"
+        enemy_shiny = bool(ledger.enemy_shiny) if ledger is not None else False
+        action, reason = choose_battle_action(
+            st, adv, intent=intent,
+            catch_species_id=self.catch_species_id,
+            switch_count=self.switches,
+            heal_item_blocked=self.heal_fail > 0,
+            allow_run=self.allow_run or intent in ("flee",),
+            enemy_shiny=enemy_shiny,
+        )
+        tool = action.get("tool", "")
+        ok, detail = self._execute(ctx, st, action)
+        new_state = ctx.state
+        assert new_state is not None
+        if tool == "battle_use_item":
+            active = self._active_mon(new_state) or self._active_mon(st)
+            hp = int(getattr(active, "hp", 0)) if active is not None else 0
+            if self._last_heal_hp is not None and hp <= self._last_heal_hp:
+                self.heal_fail += 1
+            else:
+                self.heal_fail = 0
+            self._last_heal_hp = hp
+        if tool == "battle_switch":
+            self.switches += 1
+        if tool == "battle_move":
+            self.turns += 1
+        action_key = f"battle:{tool}:{action.get('slot', action.get('item_id', action.get('button', '')))}"
+        return SkillOutcome("running" if new_state.in_battle else "done",
+                            f"{tool}: {detail} ({reason})", action_key,
+                            progress=ok, state=new_state, done=not new_state.in_battle)
+
+    @staticmethod
+    def _active_mon(st: GameStateV2):
+        if not st.party:
+            return None
+        slot = st.battle.active_own_slots[0] if (st.battle and st.battle.active_own_slots) else 1
+        if 1 <= slot <= len(st.party):
+            return st.party[slot - 1]
+        return st.party[0]
+
+    def _execute(self, ctx: SkillContext, st: GameStateV2, action: Dict[str, Any]) -> Tuple[bool, str]:
+        tool = action.get("tool")
+        try:
+            if tool == "battle_continue":
+                prev = st.dialogue
+                _, st2 = ctx.driver.tap_button("A", max_frames=45)
+                ctx.state = st2
+                return (st2.ui_screen != st.ui_screen or st2.dialogue != prev or st2.frame != st.frame), "advanced battle text"
+            bf = ctx.fsm("battle")
+            if tool == "battle_move":
+                res = bf.execute_move(int(action["slot"]), target_index=0)
+            elif tool == "battle_struggle":
+                res = bf.execute_struggle()
+            elif tool == "battle_switch":
+                slot = int(action["slot"])
+                expected = st.party[slot - 1] if 1 <= slot <= len(st.party) else None
+                res = bf.execute_switch(slot, expected_mon=expected)
+            elif tool == "battle_run":
+                res = bf.execute_run()
+            elif tool == "cancel_switch":
+                _, s2 = ctx.driver.tap_button(
+                    "B",
+                    predicate=lambda s: s.ui_screen in ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET", "OVERWORLD", "PARTY_MENU"),
+                    max_frames=90,
+                )
+                if s2.ui_screen == "PARTY_MENU":
+                    # Forced switch: pick highest-level healthy bench mon.
+                    active_slot = st.battle.active_own_slots[0] if (st.battle and st.battle.active_own_slots) else 1
+                    cands = [p for p in st.party if p.hp > 0 and not getattr(p, "is_egg", False) and p.slot != active_slot]
+                    if cands:
+                        tgt = max(cands, key=lambda p: (p.level, p.hp, -p.slot))
+                        res = bf.execute_switch(tgt.slot, expected_mon=tgt)
+                        ctx.state = res.state
+                        return res.ok, f"forced switch to slot {tgt.slot} ({tgt.species})"
+                ctx.state = s2
+                return s2.ui_screen != "PARTY_MENU", "cancelled switch"
+            elif tool == "battle_catch":
+                bf.ensure_action_menu()
+                res = ctx.fsm("bag").use_item("poke_balls", int(action["ball_item_id"]))
+            elif tool == "battle_use_item":
+                bf.ensure_action_menu()
+                iid = int(action["item_id"])
+                pocket = "berry_pouch" if any(it.item_id == iid for it in st.bag.berry_pouch) else "items"
+                res = ctx.fsm("bag").use_item(pocket, iid, target_slot=int(action.get("target_slot", 1)))
+            else:
+                return False, f"unhandled battle action {tool!r}"
+            ctx.state = res.state
+            return bool(res.ok), str(res.detail)
+        except Exception as exc:
+            return False, f"battle action {tool} raised {type(exc).__name__}: {exc}"
+
+
+class HealSkill:
+    name = "heal"
+    max_steps_budget = 400
+
+    def __init__(self, heal_map: str = "") -> None:
+        self.heal_map = heal_map
+        self.attempts = 0
+        self._nav: Optional[NavigateSkill] = None
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if not st.in_game or st.in_battle:
+            return SkillOutcome("running", "waiting for overworld", "heal:wait")
+        if not party_needs_healing(st, ctx.ledger):
+            return SkillOutcome("done", "party healthy", "heal:done", progress=True, done=True)
+        heal_map = self.heal_map or ctx.world.heal_map_for(st.map_name)
+        if not heal_map:
+            return SkillOutcome("failed", "no known heal map", "heal:none")
+        if st.map_name != heal_map:
+            if self._nav is None or self._nav.target_map != heal_map:
+                self._nav = NavigateSkill(heal_map)
+            return self._nav.step(ctx)
+        nurses = ctx.world.heal_npcs.get(heal_map, [])
+        if not nurses:
+            return SkillOutcome("failed", f"no nurse data for {heal_map}", "heal:nonurse")
+        st = ctx.state
+        assert st is not None
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "heal:ui")
+        nurse = nurses[0]
+        target = (int(nurse["x"]), int(nurse["y"]))
+        if st.map_name != heal_map:
+            return SkillOutcome("running", "navigating", "heal:nav")
+        adj = ctx.world.path_to_adjacent(heal_map, (st.x, st.y), target, avoid_warps=True)
+        if adj is None:
+            return SkillOutcome("failed", f"nurse {target} unreachable on {heal_map}", "heal:nopath")
+        path, face = adj
+        if path:
+            out = _walk_tiles(ctx, path, limit=8)
+            if ctx.state is not None and ctx.state.in_battle:
+                return SkillOutcome("running", "battle en route to healer", "heal:battle", progress=True, state=ctx.state)
+            return SkillOutcome("running", f"walking to nurse: {out[3]}", f"heal:walk:{st.x}:{st.y}",
+                                progress=out[0] in ("ok", "map_changed"), state=ctx.state)
+        if st.facing != face:
+            _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+            ctx.state = s2
+        try:
+            res, _ = ctx.fsm("heal").heal_facing_healer()
+        except Exception as exc:
+            return SkillOutcome("failed", f"heal FSM error: {exc}", "heal:fsm")
+        ctx.state = res.state
+        if res.ok:
+            return SkillOutcome("done", res.detail, "heal:ok", progress=True, done=True, state=res.state)
+        self.attempts += 1
+        if self.attempts >= 2:
+            return SkillOutcome("failed", f"heal failed twice: {res.detail}", f"heal:fail:{self.attempts}", state=res.state)
+        return SkillOutcome("running", f"heal attempt failed: {res.detail}", f"heal:retry:{self.attempts}", state=res.state)
+
+
+class ShopSkill:
+    name = "shop"
+    max_steps_budget = 300
+
+    def __init__(self, map_name: str, purchases: Tuple[Tuple[int, int], ...]) -> None:
+        self.map_name = map_name
+        self.purchases = list(purchases)
+        self._nav: Optional[NavigateSkill] = None
+        self._done_items = 0
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if st.in_battle:
+            return SkillOutcome("running", "battle interrupts shopping", "shop:battle")
+        if self._nav is None:
+            self._nav = NavigateSkill(self.map_name)
+        if st.map_name != self.map_name:
+            return self._nav.step(ctx)
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "shop:ui")
+        if self._done_items >= len(self.purchases):
+            if st.ui_screen == "BUY_MENU":
+                res = ctx.fsm("shop").exit_shop()
+                ctx.state = res.state
+                return SkillOutcome("done" if res.ok else "running", res.detail, "shop:exit", progress=res.ok,
+                                    done=res.ok, state=res.state)
+            return SkillOutcome("done", "purchases complete", "shop:done", progress=True, done=True)
+        m = ctx.world.map(self.map_name)
+        clerks = [o for o in (m.objects if m else []) if "CLERK" in o.graphics.upper() or "clerk" in o.script.lower()]
+        if not clerks:
+            return SkillOutcome("failed", f"no clerk on {self.map_name}", "shop:noclerk")
+        clerk = clerks[0]
+        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), (clerk.x, clerk.y), avoid_warps=True)
+        if adj is None:
+            return SkillOutcome("failed", f"clerk unreachable on {self.map_name}", "shop:nopath")
+        path, face = adj
+        if path:
+            status, moved, _n, detail = _walk_tiles(ctx, path, limit=8)
+            return SkillOutcome("running", f"walking to clerk: {detail}", f"shop:walk:{st.x}:{st.y}",
+                                progress=status in ("ok", "map_changed"), state=ctx.state)
+        if st.facing != face:
+            _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+            ctx.state = s2
+        if st.ui_screen != "BUY_MENU":
+            res = ctx.fsm("shop").open_buy_menu_facing_clerk()
+            ctx.state = res.state
+            s2 = res.state
+            if not res.ok and s2.ui_screen != "OVERWORLD":
+                return SkillOutcome("running", res.detail, "shop:open", progress=res.ok, state=s2)
+            if s2.ui_screen != "BUY_MENU":
+                return SkillOutcome("failed", f"could not open buy menu: {res.detail}", "shop:openfail", state=s2)
+            return SkillOutcome("running", "BUY_MENU open", "shop:opened", progress=True, state=s2)
+        item_id, qty = self.purchases[self._done_items]
+        price_info = getattr(ctx.rom_ref, "items", {}).get(item_id) if ctx.rom_ref is not None else None
+        price = int(getattr(price_info, "price", 0) or 0) if price_info is not None else 0
+        money = int(st.progression.money)
+        if price > 0:
+            qty = max(1, min(qty, 10, money // price))
+        res = ctx.fsm("shop").buy_item(item_id, qty)
+        ctx.state = res.state
+        if res.ok:
+            self._done_items += 1
+            if self._done_items >= len(self.purchases):
+                res2 = ctx.fsm("shop").exit_shop()
+                ctx.state = res2.state
+                return SkillOutcome("done", f"bought {item_id} x{qty}; {res2.detail}", "shop:bought",
+                                    progress=True, done=True, state=res2.state)
+            return SkillOutcome("running", f"bought {item_id} x{qty}", f"shop:bought:{self._done_items}",
+                                progress=True, state=res.state)
+        return SkillOutcome("failed", f"shop_buy {item_id} x{qty} failed: {res.detail}", f"shop:fail:{item_id}", state=res.state)
+
+
+class ChallengeSkill:
+    name = "challenge"
+    max_steps_budget = 500
+
+    def __init__(self, trainer_id: int, map_name: str, kind: str = "gym", order: int = 0) -> None:
+        self.trainer_id = int(trainer_id)
+        self.map_name = map_name
+        self.kind = kind
+        self.order = order
+        self._nav: Optional[NavigateSkill] = None
+        self.talks = 0
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        ledger = ctx.ledger
+        if ledger is not None and ledger.trainer_defeated(self.trainer_id):
+            return SkillOutcome("done", "trainer defeated", "challenge:done", progress=True, done=True)
+        if ledger is not None and self.kind == "champion" and ledger.game_clear:
+            return SkillOutcome("done", "champion defeated", "challenge:done", progress=True, done=True)
+        if st.in_battle:
+            return SkillOutcome("running", "battle in progress", "challenge:battle")
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "challenge:ui")
+        if st.map_name != self.map_name:
+            if self._nav is None or self._nav.target_map != self.map_name:
+                self._nav = NavigateSkill(self.map_name)
+            return self._nav.step(ctx)
+        trainer = ctx.world.major_trainer_by_id(self.trainer_id)
+        npc = trainer.get("npc") if trainer else None
+        if not npc:
+            return SkillOutcome("failed", f"no NPC coordinates for trainer {self.trainer_id}", "challenge:nonpc")
+        target = (int(npc["x"]), int(npc["y"]))
+        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), target, avoid_warps=True)
+        if adj is None:
+            return SkillOutcome("failed", f"trainer at {target} unreachable on {self.map_name}", "challenge:nopath")
+        path, face = adj
+        if path:
+            status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+            return SkillOutcome("running", f"walking to {trainer.get('name')}: {detail}",
+                                f"challenge:walk:{st.x}:{st.y}", progress=status in ("ok", "map_changed"),
+                                state=ctx.state)
+        if st.facing != face:
+            _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+            ctx.state = s2
+            st = s2
+        if self.talks >= 3 and not st.in_battle:
+            return SkillOutcome("failed", f"talked to {trainer.get('name')} {self.talks}x without a battle",
+                                "challenge:notalk")
+        self.talks += 1
+        _, s2 = ctx.driver.tap_button("A", max_frames=45)
+        ctx.state = s2
+        if s2.in_battle:
+            return SkillOutcome("running", f"challenge battle started vs {trainer.get('name')}",
+                                "challenge:talk", progress=True, state=s2)
+        if s2.ui_screen != "OVERWORLD" or s2.field_locked or s2.dialogue:
+            return SkillOutcome("running", "leader dialogue", f"challenge:talk:{self.talks}", progress=True, state=s2)
+        return SkillOutcome("running", "talked to leader", f"challenge:talk:{self.talks}", progress=True, state=s2)
+
+
+class ExploreSkill:
+    name = "explore"
+    max_steps_budget = 900
+
+    def __init__(self, map_name: str) -> None:
+        self.map_name = map_name
+        self._nav = NavigateSkill(map_name)
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if st.map_name == self.map_name and st.ui_screen == "OVERWORLD" and not st.in_battle:
+            return SkillOutcome("done", f"visited {self.map_name}", "explore:done", progress=True, done=True)
+        return self._nav.step(ctx)
+
+
+class TrainSkill:
+    name = "train"
+    max_steps_budget = 1500
+
+    def __init__(self, level_target: int, evolve_for: int = 0) -> None:
+        self.level_target = int(level_target)
+        self.evolve_for = int(evolve_for)
+        self._nav: Optional[NavigateSkill] = None
+        self._train_map: Optional[str] = None
+        self._grass_ticks = 0
+
+    def _pick_map(self, ctx: SkillContext) -> Optional[str]:
+        st = ctx.state
+        assert st is not None
+        world = ctx.world
+        if self._train_map:
+            return self._train_map
+        cands = []
+        for name, m in world.maps.items():
+            if m.grass_tiles() and m.encounters:
+                if name == st.map_name:
+                    self._train_map = name
+                    return name
+                route = world.find_map_route(st.map_name, name)
+                if route is not None:
+                    cands.append((len(route), name))
+        if not cands:
+            return None
+        cands.sort()
+        self._train_map = cands[0][1]
+        return self._train_map
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if st.in_battle:
+            return SkillOutcome("running", "training battle in progress", "train:battle")
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "train:ui")
+        if party_needs_healing(st, ctx.ledger):
+            return SkillOutcome("blocked", "party needs healing", "train:heal")
+        if self.evolve_for and ctx.ledger is not None and self.evolve_for in ctx.ledger.owned_species:
+            return SkillOutcome("done", f"evolved/obtained {self.evolve_for}", "train:evolve", progress=True, done=True)
+        levels = [int(p.level) for p in st.party if not getattr(p, "is_egg", False)]
+        if not self.evolve_for and levels and max(levels) >= self.level_target:
+            return SkillOutcome("done", f"max party level {max(levels)} >= {self.level_target}", "train:level",
+                                progress=True, done=True)
+        tmap = self._pick_map(ctx)
+        if not tmap:
+            return SkillOutcome("failed", "no reachable wild-grass map", "train:nomap")
+        if st.map_name != tmap:
+            if self._nav is None or self._nav.target_map != tmap:
+                self._nav = NavigateSkill(tmap)
+            return self._nav.step(ctx)
+        m = ctx.world.map(tmap)
+        assert m is not None
+        grass = m.grass_tiles()
+        if not grass:
+            return SkillOutcome("failed", f"{tmap} has no tall grass tiles", "train:nograss")
+        # Pick the nearest grass tile and walk a few tiles in grass.
+        start = (st.x, st.y)
+        target = min(grass, key=lambda t: abs(t[0] - start[0]) + abs(t[1] - start[1]))
+        path = ctx.world.find_tile_path(tmap, start, target, avoid_warps=True)
+        if path is None:
+            return SkillOutcome("failed", f"no path to grass tile {target}", "train:nopath")
+        self._grass_ticks += 1
+        if self._grass_ticks > 400:
+            return SkillOutcome("failed", "no training progress", "train:budget")
+        status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
+        return SkillOutcome("running", f"training walk: {detail}", f"train:walk:{start[0]}:{start[1]}",
+                            progress=status in ("ok", "map_changed"), state=ctx.state)
+
+
+class CatchSkill:
+    name = "catch"
+    max_steps_budget = 1200
+
+    def __init__(self, map_name: str, species_id: int = 0, balls_needed: int = 1) -> None:
+        self.map_name = map_name
+        self.species_id = int(species_id)
+        self.balls_needed = int(balls_needed)
+        self._nav: Optional[NavigateSkill] = None
+        self._baseline_owned: Optional[set[int]] = None
+        self._walk_ticks = 0
+
+    def _resolve_map(self, ctx: SkillContext) -> Optional[str]:
+        if self.map_name:
+            return self.map_name
+        st = ctx.state
+        assert st is not None
+        cands = []
+        for name, m in ctx.world.maps.items():
+            if m.grass_tiles() and m.encounters:
+                route = ctx.world.find_map_route(st.map_name, name) if st.map_name in ctx.world.maps else None
+                cost = len(route) if route is not None else 50
+                cands.append((cost, name))
+        if not cands:
+            return None
+        cands.sort()
+        self.map_name = cands[0][1]
+        return self.map_name
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        ledger = ctx.ledger
+        if self._baseline_owned is None:
+            self._baseline_owned = set(ledger.owned_species) if ledger is not None else set()
+        if ledger is not None:
+            if self.species_id and self.species_id in ledger.owned_species:
+                return SkillOutcome("done", f"caught species {self.species_id}", "catch:done", progress=True, done=True)
+            if not self.species_id and ledger.owned_species - self._baseline_owned:
+                return SkillOutcome("done", "caught a new species", "catch:done", progress=True, done=True)
+        if st.in_battle:
+            return SkillOutcome("running", "wild catch battle in progress", "catch:battle")
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "catch:ui")
+        if not any(b.qty > 0 for b in st.bag.poke_balls):
+            return SkillOutcome("blocked", "no Poke Balls", "catch:noballs")
+        if len([p for p in st.party if not getattr(p, "is_egg", False)]) >= 6:
+            return SkillOutcome("blocked", "party full", "catch:partyfull")
+        tmap = self._resolve_map(ctx)
+        if not tmap:
+            return SkillOutcome("failed", "no reachable grass map", "catch:nomap")
+        if st.map_name != tmap:
+            if self._nav is None or self._nav.target_map != tmap:
+                self._nav = NavigateSkill(tmap)
+            return self._nav.step(ctx)
+        m = ctx.world.map(tmap)
+        assert m is not None
+        grass = m.grass_tiles()
+        if not grass:
+            return SkillOutcome("failed", f"{tmap} has no tall grass", "catch:nograss")
+        self._walk_ticks += 1
+        if self._walk_ticks > 300:
+            return SkillOutcome("failed", f"no target encounter on {tmap}", "catch:budget")
+        start = (st.x, st.y)
+        target = min(grass, key=lambda t: abs(t[0] - start[0]) + abs(t[1] - start[1]))
+        path = ctx.world.find_tile_path(tmap, start, target, avoid_warps=True)
+        if path is None:
+            return SkillOutcome("failed", f"no path to grass {target}", "catch:nopath")
+        status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
+        return SkillOutcome("running", f"searching: {detail}", f"catch:walk:{start[0]}:{start[1]}",
+                            progress=status in ("ok", "map_changed"), state=ctx.state)
+
+
+def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLedger) -> Any:
+    """Turn a planner Task into the matching skill instance."""
+    p = task.param_dict
+    if task.kind == "heal":
+        return HealSkill(str(p.get("map", "") or ""))
+    if task.kind == "challenge":
+        return ChallengeSkill(int(p["trainer_id"]), str(p["map"]), str(p.get("kind", "gym")), int(p.get("order", 0)))
+    if task.kind == "explore":
+        return ExploreSkill(str(p["map"]))
+    if task.kind == "train":
+        return TrainSkill(int(p.get("level_target", 1)), int(p.get("evolve_for", 0) or 0))
+    if task.kind == "catch":
+        return CatchSkill(str(p.get("map", "") or ""), int(p.get("species_id", 0) or 0))
+    if task.kind == "restock":
+        return ShopSkill(str(p["map"]), tuple(tuple(x) for x in p.get("purchases", ())))
+    if task.kind == "shop":
+        return ShopSkill(str(p["map"]), tuple(tuple(x) for x in p.get("purchases", ())))
+    raise ValueError(f"unknown task kind {task.kind!r}")

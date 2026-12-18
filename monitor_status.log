@@ -1,0 +1,67 @@
+[2026-12-16 07:51:53] OK: PID=1282475 | Step=5 | Map=PalletTown | Party=
+[2026-12-16 07:56:54] OK: PID=1282475 | Step=12 | Map=PalletTown_PlayersHouse_1F | Party=
+[2026-12-16 08:01:54] OK: PID=1282475 | Step=21 | Map=PalletTown | Party=
+[2026-12-16 08:06:54] OK: PID=1282475 | Step=34 | Map=Route1 | Party=
+[2026-12-16 08:11:54] OK: PID=1282475 | Step=53 | Map=PalletTown_PlayersHouse_1F | Party=
+[2026-12-16 08:16:54] OK: PID=1282475 | Step=55 | Map=PalletTown_PlayersHouse_1F | Party=
+[2026-12-16 08:21:54] OK: PID=1282475 | Step=73 | Map=Route1 | Party=
+[2026-12-16 08:26:54] OK: PID=1282475 | Step=93 | Map=Route1 | Party=
+[2026-12-16 08:31:54] OK: PID=1282475 | Step=103 | Map=Route1 | Party=
+[2026-12-16 08:36:54] OK: PID=1282475 | Step=118 | Map=Route1 | Party=
+[2026-12-16 08:41:54] OK: PID=1282475 | Step=132 | Map=ViridianCity_School | Party=
+[2026-12-16 08:43:12] OK: PID=1282475 | Step=133 | Map=ViridianCity | Party=1 Pokemon
+[2026-12-16 08:45:02] OK: PID=1282475 | Step=136 | Map=ViridianCity_School | Party=1 Pokemon
+[2026-12-16 08:46:54] OK: PID=1282475 | Step=139 | Map=ViridianCity | Party=
+[2026-12-16 08:47:24] OK: PID=1282475 | Step=140 | Map=ViridianCity | Party=1 Pokemon
+[2026-12-16 08:47:24] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 08:51:54] OK: PID=1282475 | Step=149 | Map=ViridianCity | Party=
+[2026-12-16 08:56:55] OK: PID=1282475 | Step=154 | Map=ViridianCity_PokemonCenter_1F | Party=
+[2026-12-16 09:00:01] OK: PID=1282475 | Step=159 | Map=ViridianCity | Party=1 Pokemon
+[2026-12-16 09:00:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 09:01:55] OK: PID=1282475 | Step=163 | Map=ViridianCity | Party=
+[2026-12-16 09:06:55] OK: PID=1282475 | Step=175 | Map=ViridianCity | Party=
+[2026-12-16 09:11:55] OK: PID=1282475 | Step=181 | Map=ViridianCity | Party=
+[2026-12-16 09:15:01] OK: PID=1282475 | Step=182 | Map=ViridianCity | Party=1 Pokemon
+[2026-12-16 09:15:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 09:16:55] OK: PID=1282475 | Step=186 | Map=Route1 | Party=
+[2026-12-16 09:21:55] OK: PID=1282475 | Step=202 | Map=PalletTown | Party=
+[2026-12-16 09:26:55] OK: PID=1282475 | Step=218 | Map=PalletTown | Party=
+[2026-12-16 09:30:01] OK: PID=1282475 | Step=224 | Map=PalletTown | Party=1 Pokemon
+[2026-12-16 09:30:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 09:31:55] OK: PID=1282475 | Step=230 | Map=PalletTown | Party=
+[2026-12-16 09:36:55] OK: PID=1282475 | Step=245 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 09:41:55] OK: PID=1282475 | Step=259 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 09:45:01] OK: PID=1282475 | Step=270 | Map=PalletTown | Party=1 Pokemon
+[2026-12-16 09:45:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 09:46:55] OK: PID=1282475 | Step=277 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 09:51:56] OK: PID=1282475 | Step=292 | Map=PalletTown | Party=
+[2026-12-16 09:56:56] OK: PID=1282475 | Step=307 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 10:00:01] OK: PID=1369946 | Step=0 | Map=PalletTown_ProfessorOaksLab | Party=1 Pokemon
+[2026-12-16 10:00:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 10:01:56] OK: PID=1369946 | Step=1 | Map=PalletTown | Party=
+[2026-12-16 10:06:56] CRASHED: run_v7.py is not running
+[2026-12-16 10:07:01] RESTARTED
+[2026-12-16 10:12:01] OK: PID=1375440 | Step=4 | Map=PalletTown | Party=
+[2026-12-16 10:15:01] OK: PID=1375440 | Step=4 | Map=PalletTown | Party=1 Pokemon
+[2026-12-16 10:15:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 10:17:01] OK: PID=1375440 | Step=4 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 10:22:01] OK: PID=1375440 | Step=4 | Map=PalletTown | Party=
+[2026-12-16 10:27:01] OK: PID=1375440 | Step=4 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 10:30:01] OK: PID=1375440 | Step=4 | Map=PalletTown | Party=1 Pokemon
+[2026-12-16 10:30:01] Moved MGBA window to DVI monitor at (1920, 0)
+[2026-12-16 10:32:01] OK: PID=1375440 | Step=4 | Map=PalletTown | Party=
+[2026-12-16 10:37:01] OK: PID=1375440 | Step=4 | Map=PalletTown | Party=
+[2026-12-16 10:42:01] OK: PID=1375440 | Step=4 | Map=PalletTown_ProfessorOaksLab | Party=
+[2026-12-16 10:45:01] CRASHED: run_v7.py not running. Restarting...
+[2026-12-16 10:45:01] RESTARTED: New PID=1925161
+[2026-12-16 10:47:01] CRASHED: run_v7.py is not running
+[2026-12-16 10:47:06] RESTARTED
+[2026-12-16 10:52:07] CRASHED: run_v7.py is not running
+[2026-12-16 10:52:12] RESTARTED
+[2026-12-16 10:57:12] CRASHED: run_v7.py is not running
+[2026-12-16 10:57:17] RESTARTED
+[2026-12-16 11:00:02] CRASHED: run_v7.py not running. Restarting...
+[2026-12-16 11:00:02] RESTARTED: New PID=1942993
+[2026-12-16 11:02:17] OK: PID=1942993 | Step=7 | Map=PalletTown | Party=
+[2026-12-16 11:07:17] CRASHED: run_v7.py is not running
+[2026-12-16 11:07:22] RESTARTED

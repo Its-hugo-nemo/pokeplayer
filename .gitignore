@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+state/
+state_backup_*/
+state_remote/
+roms/*.gba
+roms/*.sav
+roms/*.ss*
+*.sym
+*.sav
+*.sav.backup_*
+*.ss*
+.venv/
+venv/

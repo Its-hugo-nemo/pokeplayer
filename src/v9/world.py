@@ -1,0 +1,448 @@
+"""V9 static Kanto world model and route planning.
+
+Data comes from ``data/v9_world.json`` (built by tools/v9_extract_world.py).  The
+world model is read-only and deterministic: collision, connections, warps, NPCs,
+encounters and major trainers all have one source of truth.
+"""
+from __future__ import annotations
+
+import heapq
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+DIRS: Dict[str, Tuple[int, int]] = {
+    "UP": (0, -1),
+    "DOWN": (0, 1),
+    "LEFT": (-1, 0),
+    "RIGHT": (1, 0),
+}
+OPPOSITE = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
+DEFAULT_WORLD_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "v9_world.json"
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True)
+class Connection:
+    direction: str
+    map_name: str
+    map_id: str
+    offset: int
+
+
+@dataclass(frozen=True)
+class Warp:
+    x: int
+    y: int
+    dest_map: str
+    dest_warp_id: int
+
+
+@dataclass(frozen=True)
+class WorldObject:
+    x: int
+    y: int
+    kind: str
+    script: str
+    graphics: str
+    trainer_type: str = "TRAINER_TYPE_NONE"
+
+
+@dataclass
+class WorldMap:
+    name: str
+    map_id: str
+    width: int
+    height: int
+    collision: List[str]
+    tall_grass: Optional[List[str]]
+    connections: List[Connection]
+    warps: List[Warp]
+    objects: List[WorldObject]
+    signs: List[Tuple[int, int]]
+    encounters: List[dict]
+    map_type: str = ""
+    region: str = ""
+
+    def in_bounds(self, x: int, y: int) -> bool:
+        return 0 <= x < self.width and 0 <= y < self.height
+
+    def walkable(self, x: int, y: int) -> bool:
+        return self.in_bounds(x, y) and self.collision[y][x] == "0"
+
+    def is_grass(self, x: int, y: int) -> bool:
+        return bool(self.tall_grass) and self.in_bounds(x, y) and self.tall_grass[y][x] == "1"
+
+    def grass_tiles(self) -> List[Tuple[int, int]]:
+        if not self.tall_grass:
+            return []
+        return [(x, y) for y, row in enumerate(self.tall_grass)
+                for x, ch in enumerate(row) if ch == "1"]
+
+    def warp_at(self, x: int, y: int) -> Optional[Warp]:
+        for w in self.warps:
+            if w.x == x and w.y == y:
+                return w
+        return None
+
+    def connection(self, direction: str) -> Optional[Connection]:
+        for c in self.connections:
+            if c.direction == direction:
+                return c
+        return None
+
+    def encounter_species_ids(self) -> Set[int]:
+        return {int(e["species_id"]) for e in self.encounters if e.get("species_id")}
+
+
+@dataclass(frozen=True)
+class MapEdge:
+    from_map: str
+    to_map: str
+    kind: str  # border | warp
+    direction: str = ""  # for border hops
+    warp_xy: Optional[Tuple[int, int]] = None
+    entry_xy: Optional[Tuple[int, int]] = None  # known entry tile for warp edges
+
+
+class World:
+    """Static Kanto data pack + deterministic route planning."""
+
+    def __init__(self, pack: dict) -> None:
+        self.pack = pack
+        self.maps: Dict[str, WorldMap] = {}
+        for name, m in pack.get("maps", {}).items():
+            self.maps[name] = WorldMap(
+                name=name,
+                map_id=str(m.get("id", "")),
+                width=int(m.get("layout_width", 0) or 0),
+                height=int(m.get("layout_height", 0) or 0),
+                collision=list(m.get("collision") or []),
+                tall_grass=m.get("tall_grass"),
+                connections=[
+                    Connection(c.get("direction", ""), c.get("map_name", ""),
+                               c.get("map_id", ""), int(c.get("offset", 0)))
+                    for c in m.get("connections", [])
+                ],
+                warps=[
+                    Warp(int(w.get("x", 0)), int(w.get("y", 0)), w.get("dest_map_name", ""),
+                         _safe_int(w.get("dest_warp_id", 0), -1))
+                    for w in m.get("warps", [])
+                ],
+                objects=[
+                    WorldObject(int(o.get("x", 0)), int(o.get("y", 0)), o.get("kind", "npc"),
+                                o.get("script", ""), o.get("graphics", ""),
+                                o.get("trainer_type", "TRAINER_TYPE_NONE"))
+                    for o in m.get("objects", [])
+                ],
+                signs=[(int(s["x"]), int(s["y"])) for s in m.get("signs", [])],
+                encounters=list(m.get("encounters", [])),
+                map_type=m.get("map_type", ""),
+                region=m.get("region", ""),
+            )
+        self.major_trainers: List[dict] = list(pack.get("major_trainers", []))
+        self.trainer_names: Dict[str, str] = dict(pack.get("trainer_names", {}))
+        self.trainer_constants: Dict[str, int] = dict(pack.get("trainer_constants", {}))
+        self.species_constants: Dict[str, int] = dict(pack.get("species_constants", {}))
+        self.landmarks: List[str] = list(pack.get("landmarks", []))
+        self.encounter_species: Set[int] = {int(x) for x in pack.get("encounter_species_leafgreen", [])}
+        self.gift_species: Set[int] = {int(x) for x in pack.get("gift_species", [])}
+        self.static_species: Set[int] = {int(x) for x in pack.get("static_species", [])}
+        self.starter_species: Set[int] = {int(x) for x in pack.get("starter_species", [])}
+        self.obtainable_species: Set[int] = {int(x) for x in pack.get("obtainable_species_single_cart", [])}
+        self.heal_npcs: Dict[str, List[dict]] = dict(pack.get("heal_npcs", {}))
+        self.evolutions: Dict[str, List[str]] = dict(pack.get("evolutions", {}))
+        self._species_maps: Dict[int, List[dict]] = {}
+        for m in self.maps.values():
+            for e in m.encounters:
+                sid = e.get("species_id")
+                if sid:
+                    self._species_maps.setdefault(int(sid), []).append({
+                        "map": m.name,
+                        "slot": e.get("slot", ""),
+                        "min_level": int(e.get("min_level", 0) or 0),
+                        "max_level": int(e.get("max_level", 0) or 0),
+                    })
+        self._edge_cache: Dict[str, List[MapEdge]] = {}
+
+    # ----- loading ---------------------------------------------------------
+    @classmethod
+    def load(cls, path: Optional[Path | str] = None) -> "World":
+        p = Path(path) if path else DEFAULT_WORLD_PATH
+        return cls(json.loads(Path(p).read_text()))
+
+    # ----- queries ---------------------------------------------------------
+    def map(self, name: str) -> Optional[WorldMap]:
+        return self.maps.get(name)
+
+    def border_dest(self, map_name: str, direction: str, xy: Tuple[int, int]) -> Optional[Tuple[str, Tuple[int, int]]]:
+        """Destination map and tile when stepping off ``map_name``'s edge in ``direction``."""
+        m = self.maps.get(map_name)
+        if m is None:
+            return None
+        direction = direction.upper()
+        x, y = xy
+        conn = m.connection(direction)
+        if conn is None:
+            return None
+        dest = self.maps.get(conn.map_name)
+        if dest is None:
+            return None
+        if direction == "LEFT":
+            if x != 0:
+                return None
+            dx, dy = dest.width - 1, y - conn.offset
+        elif direction == "RIGHT":
+            if x != m.width - 1:
+                return None
+            dx, dy = 0, y - conn.offset
+        elif direction == "UP":
+            if y != 0:
+                return None
+            dx, dy = x - conn.offset, dest.height - 1
+        elif direction == "DOWN":
+            if y != m.height - 1:
+                return None
+            dx, dy = x - conn.offset, 0
+        else:
+            return None
+        if not dest.walkable(dx, dy):
+            return None
+        return dest.name, (dx, dy)
+
+    def border_exits(self, map_name: str, direction: str) -> List[Tuple[int, int]]:
+        """Source edge tiles that actually cross into a walkable destination tile."""
+        m = self.maps.get(map_name)
+        if m is None:
+            return []
+        direction = direction.upper()
+        if direction == "LEFT":
+            edge = [(0, y) for y in range(m.height)]
+        elif direction == "RIGHT":
+            edge = [(m.width - 1, y) for y in range(m.height)]
+        elif direction == "UP":
+            edge = [(x, 0) for x in range(m.width)]
+        elif direction == "DOWN":
+            edge = [(x, m.height - 1) for x in range(m.width)]
+        else:
+            return []
+        return [(x, y) for (x, y) in edge
+                if m.walkable(x, y) and self.border_dest(map_name, direction, (x, y)) is not None]
+
+    def warp_destination(self, map_name: str, warp: Warp) -> Optional[Tuple[str, Tuple[int, int]]]:
+        dest = self.maps.get(warp.dest_map)
+        if dest is None:
+            return None
+        if 0 <= warp.dest_warp_id < len(dest.warps):
+            w = dest.warps[warp.dest_warp_id]
+            return dest.name, (w.x, w.y)
+        return dest.name, None
+
+    def maps_with_species(self, species_id: int) -> List[dict]:
+        return list(self._species_maps.get(int(species_id), []))
+
+    def species_name_hint(self, species_id: int) -> str:
+        # Display only; ledger uses ids.  Prefer the game's own species table when available.
+        for m in self.maps.values():
+            for e in m.encounters:
+                if e.get("species_id") == species_id:
+                    return str(e.get("species_key", "")).replace("SPECIES_", "").replace("_", " ").title()
+        return f"#{species_id}"
+
+    # ----- tile pathfinding ------------------------------------------------
+    def find_tile_path(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        goal: Tuple[int, int],
+        *,
+        allow_goal_blocked: bool = False,
+        avoid_warps: bool = False,
+        avoid: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Optional[List[Tuple[int, int]]]:
+        """A* over one map's collision grid.  Returns tiles from start+1 .. goal."""
+        m = self.maps.get(map_name)
+        if m is None:
+            return None
+        sx, sy = start
+        gx, gy = goal
+        if not m.in_bounds(sx, sy) or not m.in_bounds(gx, gy):
+            return None
+        if not m.walkable(sx, sy):
+            # Allow starting on a warp/script tile.
+            pass
+        goal_ok = m.walkable(gx, gy) or allow_goal_blocked
+        if not goal_ok:
+            return None
+        avoid = avoid or set()
+        warp_tiles = {(w.x, w.y) for w in m.warps} if avoid_warps else set()
+        if (gx, gy) in warp_tiles:
+            warp_tiles.discard((gx, gy))
+        open_heap: List[Tuple[int, int, Tuple[int, int]]] = []
+        g_score: Dict[Tuple[int, int], int] = {(sx, sy): 0}
+        parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        heapq.heappush(open_heap, (abs(gx - sx) + abs(gy - sy), 0, (sx, sy)))
+        counter = 1
+        while open_heap:
+            _, dist, cur = heapq.heappop(open_heap)
+            if cur == (gx, gy):
+                path = []
+                while cur != (sx, sy):
+                    path.append(cur)
+                    cur = parent[cur]
+                path.reverse()
+                return path
+            if dist != g_score.get(cur):
+                continue
+            cx, cy = cur
+            for d, (dx, dy) in DIRS.items():
+                nx, ny = cx + dx, cy + dy
+                if not m.in_bounds(nx, ny):
+                    continue
+                if (nx, ny) != (gx, gy):
+                    if not m.walkable(nx, ny):
+                        continue
+                elif not goal_ok:
+                    continue
+                if (nx, ny) in avoid or (nx, ny) in warp_tiles:
+                    continue
+                nd = dist + 1
+                if nd < g_score.get((nx, ny), 10 ** 9):
+                    g_score[(nx, ny)] = nd
+                    parent[(nx, ny)] = cur
+                    counter += 1
+                    heapq.heappush(open_heap, (nd + abs(gx - nx) + abs(gy - ny), nd, (nx, ny)))
+        return None
+
+    def path_to_adjacent(self, map_name: str, start: Tuple[int, int], target: Tuple[int, int],
+                         *, avoid_warps: bool = True,
+                         allow_distance_2: bool = True) -> Optional[Tuple[List[Tuple[int, int]], str]]:
+        """Path to a reachable tile next to ``target`` plus facing dir.
+
+        Distance 2 is the fallback for counter NPCs (nurse, shop clerk).
+        """
+        m = self.maps.get(map_name)
+        if m is None:
+            return None
+        best: Optional[Tuple[int, int, List[Tuple[int, int]], str]] = None
+        for dist in (1, 2):
+            if dist == 2 and not allow_distance_2:
+                break
+            for d in ("UP", "DOWN", "LEFT", "RIGHT"):
+                dx, dy = DIRS[d]
+                ax, ay = target[0] + dx * dist, target[1] + dy * dist
+                if not m.walkable(ax, ay):
+                    continue
+                p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps)
+                if p is None:
+                    continue
+                if best is None or (dist, len(p)) < (best[0], best[1]):
+                    best = (dist, len(p), p, OPPOSITE[d])
+        if best is None:
+            return None
+        return best[2], best[3]
+
+    # ----- map graph -------------------------------------------------------
+    def _edges_from(self, map_name: str) -> List[MapEdge]:
+        if map_name in self._edge_cache:
+            return self._edge_cache[map_name]
+        m = self.maps.get(map_name)
+        edges: List[MapEdge] = []
+        if m is not None:
+            for c in m.connections:
+                # Only keep a border edge if at least one exit tile is walkable.
+                if self.border_exits(map_name, c.direction):
+                    edges.append(MapEdge(map_name, c.map_name, "border", direction=c.direction))
+            for w in m.warps:
+                if w.dest_map and w.dest_map != map_name:
+                    dest = self.warp_destination(map_name, w)
+                    entry = dest[1] if dest else None
+                    edges.append(MapEdge(map_name, w.dest_map, "warp",
+                                         warp_xy=(w.x, w.y), entry_xy=entry))
+        self._edge_cache[map_name] = edges
+        return edges
+
+    def find_map_route(self, start_map: str, goal_map: str) -> Optional[List[MapEdge]]:
+        """Dijkstra over the map graph.  Returns the edges to traverse."""
+        if start_map == goal_map:
+            return []
+        if start_map not in self.maps or goal_map not in self.maps:
+            return None
+        dist: Dict[str, int] = {start_map: 0}
+        prev: Dict[str, Tuple[str, MapEdge]] = {}
+        heap: List[Tuple[int, int, str]] = [(0, 0, start_map)]
+        counter = 1
+        while heap:
+            d, _, cur = heapq.heappop(heap)
+            if cur == goal_map:
+                break
+            if d != dist.get(cur):
+                continue
+            for e in self._edges_from(cur):
+                if e.to_map not in self.maps:
+                    continue
+                nd = d + (1 if e.kind == "border" else 2)
+                if nd < dist.get(e.to_map, 10 ** 9):
+                    dist[e.to_map] = nd
+                    prev[e.to_map] = (cur, e)
+                    counter += 1
+                    heapq.heappush(heap, (nd, counter, e.to_map))
+        if goal_map not in dist:
+            return None
+        hops: List[MapEdge] = []
+        cur = goal_map
+        while cur != start_map:
+            p, e = prev[cur]
+            hops.append(e)
+            cur = p
+        hops.reverse()
+        return hops
+
+    # ----- encounters & major trainers ------------------------------------
+    def where_to_find(self, species_id: int, from_map: Optional[str] = None) -> List[dict]:
+        """Ranked places a species can be found, nearest map graph distance first."""
+        cands = self.maps_with_species(species_id)
+        if not cands:
+            return []
+        if from_map:
+            order = {m: i for i, m in enumerate([from_map])}
+            scored = []
+            for c in cands:
+                route = self.find_map_route(from_map, c["map"]) if from_map in self.maps else None
+                cost = len(route) if route is not None else 99 + len(scored)
+                scored.append((cost, c))
+            scored.sort(key=lambda t: t[0])
+            return [c for _, c in scored]
+        return cands
+
+    def gym_for_badge(self, badge_index: int) -> Optional[dict]:
+        for t in self.major_trainers:
+            if t.get("kind") == "gym" and int(t.get("order", 0)) == badge_index:
+                return t
+        return None
+
+    def major_trainer_by_id(self, trainer_id: int) -> Optional[dict]:
+        for t in self.major_trainers:
+            if int(t.get("trainer_id", -1)) == int(trainer_id):
+                return t
+        return None
+
+    def heal_map_for(self, map_name: str) -> Optional[str]:
+        """Nearest healing NPC map reachable from ``map_name`` (by map-graph hops)."""
+        if map_name in self.heal_npcs:
+            return map_name
+        best: Optional[Tuple[int, str]] = None
+        for hmap in self.heal_npcs:
+            route = self.find_map_route(map_name, hmap)
+            if route is None:
+                continue
+            if best is None or len(route) < best[0]:
+                best = (len(route), hmap)
+        return best[1] if best else None
