@@ -404,6 +404,68 @@ class World:
                     q.append(nxt)
         return visited
 
+    def encounter_tiles(self, map_name: str) -> List[Tuple[int, int]]:
+        """Tiles where a walking encounter can trigger on this map.
+
+        Tall-grass tiles when the map has any.  Cave/floor maps (Mt Moon) carry
+        ``land_mons`` encounters with no tall grass at all: every walkable,
+        non-warp floor tile can roll an encounter, so return those instead of
+        letting Catch/Train fail with "has no tall grass".
+        """
+        m = self.maps.get(map_name)
+        if m is None or not m.encounters:
+            return []
+        grass = m.grass_tiles()
+        if grass:
+            return grass
+        has_land = any(str(e.get("slot", "land_mons")) == "land_mons" for e in m.encounters)
+        if not has_land:
+            return []
+        warp_tiles = {(w.x, w.y) for w in m.warps}
+        return [(x, y) for y in range(m.height) for x in range(m.width)
+                if m.walkable(x, y) and (x, y) not in warp_tiles]
+
+    def nearest_reachable_tile(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        targets: Set[Tuple[int, int]],
+        avoid: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
+        """Nearest tile in ``targets`` reachable from ``start`` via directed BFS.
+
+        Postcondition: returns ``(target_xy, path)`` with minimum step cost
+        (1-tile walks and 2-tile ledge jumps both cost 1), or ``(None, None)``.
+        ``avoid`` tiles (live NPCs / static objects) are never entered or chosen.
+        """
+        m = self.maps.get(map_name)
+        if m is None or not m.in_bounds(*start) or not targets:
+            return None, None
+        blocked = set(avoid or ())
+        targets_ok = {t for t in targets if t not in blocked}
+        if not targets_ok:
+            return None, None
+        warp_tiles = {(w.x, w.y) for w in m.warps}
+        visited: Set[Tuple[int, int]] = {start}
+        parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            if cur in targets_ok:
+                path: List[Tuple[int, int]] = []
+                node = cur
+                while node != start:
+                    path.append(node)
+                    node = parent[node]
+                path.reverse()
+                return cur, path
+            for nxt in self._neighbors(m, cur, avoid=blocked, warp_tiles=warp_tiles):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    parent[nxt] = cur
+                    q.append(nxt)
+        return None, None
+
     def nearest_reachable_grass(
         self,
         map_name: str,
@@ -416,31 +478,9 @@ class World:
         if no grass tile is reachable.  No Manhattan candidate cap is applied.
         """
         m = self.maps.get(map_name)
-        if m is None or not m.in_bounds(*start):
+        if m is None:
             return None, None
-        grass_set = set(m.grass_tiles())
-        if not grass_set:
-            return None, None
-        warp_tiles = {(w.x, w.y) for w in m.warps}
-        visited: Set[Tuple[int, int]] = {start}
-        parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
-        q = deque([start])
-        while q:
-            cur = q.popleft()
-            if cur in grass_set:
-                path: List[Tuple[int, int]] = []
-                node = cur
-                while node != start:
-                    path.append(node)
-                    node = parent[node]
-                path.reverse()
-                return cur, path
-            for nxt in self._neighbors(m, cur, avoid=set(), warp_tiles=warp_tiles):
-                if nxt not in visited:
-                    visited.add(nxt)
-                    parent[nxt] = cur
-                    q.append(nxt)
-        return None, None
+        return self.nearest_reachable_tile(map_name, start, set(m.grass_tiles()))
 
     def find_tile_path(
         self,

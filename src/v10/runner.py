@@ -759,11 +759,17 @@ class EngineV10:
                 self._pending_failure = None
             if chosen is None:
                 if self._pending_failure and self._pending_failure.get("paused"):
+                    failed = self._pending_failure
+                    # Emit the pause diagnostic once, then re-arm: the failed task
+                    # rows stay blocked until the guard cooldown expires or the
+                    # state/condition changes, after which the planner retries
+                    # candidates again.  Latching `paused` here stalled forever.
+                    self._pending_failure = None
                     return self._tick_tail(
-                        state, "stalled",
-                        f"task paused: {self._pending_failure.get('reason')} "
-                        f"(needs {self._pending_failure.get('required_state') or 'unknown prerequisite'})",
-                        "planner", action_key="planner:paused", progress=False,
+                        state, "idle",
+                        f"task paused: {failed.get('reason')} "
+                        f"(needs {failed.get('required_state') or 'unknown prerequisite'}); re-arming",
+                        "planner", action_key="planner:paused", progress=True,
                         extra_checkpoint=False)
                 return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates waiting)",
                                        "planner", action_key="idle", progress=True, extra_checkpoint=False)

@@ -61,21 +61,36 @@ class SkillContext:
         return self._fsms[name]
 
 
-def _visible_object_avoid(state: GameStateV2) -> Set[Tuple[int, int]]:
-    """Tiles occupied by visible NPC/object sprites (live RAM) to keep out of paths.
+def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[int, int]]:
+    """Tiles occupied by NPC/object sprites to keep out of paths.
 
-    Trainers who walk up to battle then stand next to the player on a corridor tile
-    (Mt Moon 1F (15,17)): the static world pack has no object positions, so the
-    navigator walked into the NPC forever ("blocked walking LEFT").
+    Combines live ``visible_objects`` (trainers who moved/walked next to the
+    player) with the static pack's object list for the current map (scientists,
+    item balls, fossils).  The decoder only reports a subset of NPCs; relying on
+    it alone walked the player into the Mt Moon B2F scientist at (13,11) and got
+    ``blocked walking LEFT`` from (14,11).
     """
     out: Set[Tuple[int, int]] = set()
+    own = (getattr(state, "x", None), getattr(state, "y", None))
     for o in getattr(state, "visible_objects", []) or []:
         x = getattr(o, "x", None)
         y = getattr(o, "y", None)
         if x is None or y is None:
             continue
-        if (int(x), int(y)) != (state.x, state.y):
+        if (int(x), int(y)) != own:
             out.add((int(x), int(y)))
+    if world is not None:
+        m = world.map(getattr(state, "map_name", ""))
+        if m is not None:
+            for o in getattr(m, "objects", []) or []:
+                ox, oy = getattr(o, "x", None), getattr(o, "y", None)
+                # The two Mt Moon fossils sit in the only 2-tile corridor to the
+                # B2F exit; one is removed when picked, so avoiding both would
+                # seal the corridor. They are interaction objects, not walkers.
+                if "Fossil" in str(getattr(o, "script", "")):
+                    continue
+                if ox is not None and oy is not None and (int(ox), int(oy)) != own:
+                    out.add((int(ox), int(oy)))
     return out
 
 
@@ -159,7 +174,7 @@ class NavigateSkill:
         cur_map = st.map_name
         if world.map(cur_map) is None:
             return SkillOutcome("failed", f"unknown map {cur_map!r} in static world", "nav:unknown")
-        avoid = _visible_object_avoid(st)
+        avoid = _visible_object_avoid(st, ctx.world)
 
         if cur_map == self.target_map:
             if self.target_xy is None or (st.x, st.y) == self.target_xy:
@@ -584,7 +599,7 @@ class HealSkill:
         if st.map_name != heal_map:
             return SkillOutcome("running", "navigating", "heal:nav")
         adj = ctx.world.path_to_adjacent(heal_map, (st.x, st.y), target, avoid_warps=True,
-                                         avoid=_visible_object_avoid(st))
+                                         avoid=_visible_object_avoid(st, ctx.world))
         if adj is None:
             return SkillOutcome("failed", f"nurse {target} unreachable on {heal_map}", "heal:nopath")
         path, face = adj
@@ -645,7 +660,7 @@ class ShopSkill:
             return SkillOutcome("failed", f"no clerk on {self.map_name}", "shop:noclerk")
         clerk = clerks[0]
         adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), (clerk.x, clerk.y), avoid_warps=True,
-                                         avoid=_visible_object_avoid(st))
+                                         avoid=_visible_object_avoid(st, ctx.world))
         if adj is None:
             return SkillOutcome("failed", f"clerk unreachable on {self.map_name}", "shop:nopath")
         path, face = adj
@@ -720,7 +735,7 @@ class ChallengeSkill:
             return SkillOutcome("failed", f"no NPC coordinates for trainer {self.trainer_id}", "challenge:nonpc")
         target = (int(npc["x"]), int(npc["y"]))
         adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), target, avoid_warps=True,
-                                         avoid=_visible_object_avoid(st))
+                                         avoid=_visible_object_avoid(st, ctx.world))
         if adj is None:
             return SkillOutcome("failed", f"trainer at {target} unreachable on {self.map_name}", "challenge:nopath")
         path, face = adj
@@ -783,7 +798,7 @@ class TrainSkill:
             return self._train_map
         cands = []
         for name, m in world.maps.items():
-            if m.grass_tiles() and m.encounters:
+            if world.encounter_tiles(name):
                 if name == st.map_name:
                     self._train_map = name
                     return name
@@ -822,13 +837,15 @@ class TrainSkill:
             return self._nav.step(ctx)
         m = ctx.world.map(tmap)
         assert m is not None
-        grass = m.grass_tiles()
+        grass = ctx.world.encounter_tiles(tmap)
         if not grass:
-            return SkillOutcome("failed", f"{tmap} has no tall grass tiles", "train:nograss")
-        # Pick the nearest grass tile that is actually walkable from here (one-way
-        # ledges make the Manhattan-nearest tile unreachable on some maps).
+            return SkillOutcome("failed", f"{tmap} has no encounter tiles", "train:nograss")
+        # Pick the nearest encounter tile that is actually walkable from here (one-way
+        # ledges make the Manhattan-nearest tile unreachable on some maps; cave floors
+        # have encounters on every walkable tile, not just tall grass).
         start = (st.x, st.y)
-        target, path = ctx.world.nearest_reachable_grass(tmap, start)
+        avoid = _visible_object_avoid(st, ctx.world)
+        target, path = ctx.world.nearest_reachable_tile(tmap, start, set(grass), avoid=avoid)
         if target is None or path is None:
             dest = min(grass, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
             rr = ctx.world.find_region_route(tmap, start, tmap, dest)
@@ -842,7 +859,7 @@ class TrainSkill:
             grass_set = set(grass)
             for dx, dy in DIRS.values():
                 nb = (start[0] + dx, start[1] + dy)
-                if nb in grass_set:
+                if nb in grass_set and nb not in avoid:
                     path = [nb]
                     break
             if not path:
@@ -875,7 +892,7 @@ class CatchSkill:
         assert st is not None
         cands = []
         for name, m in ctx.world.maps.items():
-            if m.grass_tiles() and m.encounters:
+            if ctx.world.encounter_tiles(name):
                 route = ctx.world.find_map_route(st.map_name, name) if st.map_name in ctx.world.maps else None
                 cost = len(route) if route is not None else 50
                 cands.append((cost, name))
@@ -916,14 +933,15 @@ class CatchSkill:
             return self._nav.step(ctx)
         m = ctx.world.map(tmap)
         assert m is not None
-        grass = m.grass_tiles()
+        grass = ctx.world.encounter_tiles(tmap)
         if not grass:
-            return SkillOutcome("failed", f"{tmap} has no tall grass", "catch:nograss")
+            return SkillOutcome("failed", f"{tmap} has no encounter tiles", "catch:nograss")
         self._walk_ticks += 1
         if self._walk_ticks > 300:
             return SkillOutcome("failed", f"no target encounter on {tmap}", "catch:budget")
         start = (st.x, st.y)
-        target, path = ctx.world.nearest_reachable_grass(tmap, start)
+        avoid = _visible_object_avoid(st, ctx.world)
+        target, path = ctx.world.nearest_reachable_tile(tmap, start, set(grass), avoid=avoid)
         if target is None or path is None:
             # No grass reachable in this tile region (one-way ledges): leave the region
             # through the region graph (e.g. Route 4 west -> Mt Moon cave -> Route 4 east).
@@ -941,7 +959,7 @@ class CatchSkill:
             grass_set = set(grass)
             for dx, dy in DIRS.values():
                 nb = (start[0] + dx, start[1] + dy)
-                if nb in grass_set:
+                if nb in grass_set and nb not in avoid:
                     path = [nb]
                     break
             if not path:
