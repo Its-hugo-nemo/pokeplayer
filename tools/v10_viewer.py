@@ -690,10 +690,11 @@ function renderParty() {
       html += `<div class="pm-card empty">[ empty slot ${i + 1} ]</div>`;
     } else {
       const pct = Math.max(0, Math.min(100, Number(p.hp_pct ?? (p.max_hp ? Math.round(100 * p.hp / p.max_hp) : 0))));
-      const nm = p.nickname && p.nickname !== p.species ? `${p.nickname} (${p.species})` : p.species;
+      const nk = String(p.nickname || '').trim();
+      const nm = nk && nk !== p.species && new Set(nk).size > 1 ? `${nk} (${p.species})` : p.species;
       const st = p.status && p.status !== 'OK' ? ` [${p.status}]` : '';
       const img = p.species_id ? `<img src="/sprite/${p.species_id}.png" alt="">` : '';
-      const moves = (p.moves || []).join(' · ');
+      const moves = (p.moves || []).filter(x => x && x !== '-').join(' · ');
       html += `
         <div class="pm-card">
           ${img}
@@ -1046,13 +1047,17 @@ class ViewerCore:
             mx = int(p.get("max_hp", 1) or 1)
             hp = int(p.get("hp", 0) or 0)
             pct = int(p.get("hp_pct", 0) or 0) if p.get("hp_pct") is not None else int(100 * hp / mx)
+            species = str(p.get("species") or "?")
+            nick = str(p.get("nickname") or "").strip()
+            if not nick or nick == species or len(set(nick)) <= 1:
+                nick = species
             party_out.append({
-                "name": p.get("nickname") or p.get("species") or "?",
-                "species": p.get("species", ""),
+                "name": nick,
+                "species": species,
                 "species_id": int(p.get("species_id", 0) or 0),
                 "level": int(p.get("level", 1) or 1),
                 "hp": hp, "max_hp": mx, "pct": max(0, min(100, pct)),
-                "moves": " ".join(p.get("moves") or []),
+                "moves": " ".join(m for m in (p.get("moves") or []) if m and m != "-"),
                 "sprite": bool(p.get("species_id")),
             })
         chat_out: List[Dict[str, Any]] = []
@@ -1077,6 +1082,8 @@ class ViewerCore:
                     msg += " | loss review: " + loss
                 if err:
                     msg += " | err: " + err
+                if h.get("patch_errors"):
+                    msg += " | patch rejected: " + "; ".join(str(x) for x in list(h.get("patch_errors"))[:2])
                 who, color = "Commander", "#d2a8ff"
             else:
                 msg = "waiting for decision: " + (err or "no proposal")
@@ -1089,7 +1096,7 @@ class ViewerCore:
                 "model": esc(h.get("model") or ""),
                 "ms": int(h.get("latency_ms") or 0) or None,
                 "tok": (f"plan v{int(h.get('plan_version') or 0)}" if h.get("plan_version") else ""),
-                "trunc": bool(h.get("patch_errors")),
+                "trunc": False,
             })
         return {
             "boot_id": "",
