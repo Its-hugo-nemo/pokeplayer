@@ -135,14 +135,17 @@ def test_real_pack_route4_ledges_and_cerulean_route():
     assert exits
     assert all(world.find_tile_path("Route4", (11, 19), ex) is None for ex in exits)
 
-    # Navigator fails cleanly with required_state="route" instead of looping.
+    # Region-aware routing (p1g): the only walking route to Cerulean City leaves
+    # Route 4's west region through the Mt Moon cave, so the first hop is the
+    # Route4 (19,5) warp into MtMoon_1F, not the unreachable RIGHT border.
     st = make_state(map_name="Route4", x=11, y=19, party=[make_mon(level=15)])
     drv = LedgeRecordingDriver(world, st)
     ctx = SkillContext(drv, world)
     ctx.state = st
+    rr = world.find_region_route("Route4", (11, 19), "CeruleanCity")
+    assert rr and rr[0].kind == "warp" and rr[0].to_map == "MtMoon_1F" and rr[0].warp_xy == (19, 5)
     out = NavigateSkill("CeruleanCity").step(ctx)
-    assert out.status == "failed"
-    assert out.required_state == "route"
+    assert out.status == "running", out
 
     # From Mt. Moon east exit (32, 5), a path to RIGHT border exists via >=1 ledge jump.
     paths = [p for ex in exits if (p := world.find_tile_path("Route4", (32, 5), ex)) is not None]

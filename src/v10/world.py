@@ -139,6 +139,19 @@ class WorldMap:
 
 
 @dataclass(frozen=True)
+class RegionEdge:
+    """Directed edge between tile regions of maps (border crossing or warp)."""
+
+    from_map: str
+    from_region: int
+    to_map: str
+    to_region: int
+    kind: str  # border | warp
+    direction: str = ""
+    warp_xy: Optional[Tuple[int, int]] = None
+
+
+@dataclass(frozen=True)
 class MapEdge:
     from_map: str
     to_map: str
@@ -209,6 +222,9 @@ class World:
                     })
         self._edge_cache: Dict[str, List[MapEdge]] = {}
         self._route_graph_cache: Dict[str, Tuple[Dict[str, int], Dict[str, Tuple[str, MapEdge]]]] = {}
+        self._region_cache: Dict[str, dict] = {}
+        self._region_graph_cache: Optional[Dict[Tuple[str, int], List[RegionEdge]]] = None
+        self._region_route_cache: Dict[Tuple[Any, ...], Optional[List[RegionEdge]]] = {}
 
     # ----- loading ---------------------------------------------------------
     @classmethod
@@ -509,6 +525,168 @@ class World:
         if best is None:
             return None
         return best[2], best[3]
+
+    # ----- tile regions (directed reachability incl. one-way ledges) -------
+    def regions(self, map_name: str) -> dict:
+        """Connected tile regions of ``map_name`` under directed moves.
+
+        Edges are 1-tile walks plus one-way 2-tile ledge jumps, so a ledge that
+        cannot be climbed splits the map into separate regions (Route 4's west
+        and east halves are different regions; the real path is through Mt Moon).
+        Returns ``{"tile_region": {(x, y): rid}, "region_tiles": {rid: [(x, y), ...]}}``.
+        """
+        cached = self._region_cache.get(map_name)
+        if cached is not None:
+            return cached
+        m = self.maps.get(map_name)
+        if m is None:
+            return {"tile_region": {}, "region_tiles": {}}
+        tile_region: Dict[Tuple[int, int], int] = {}
+        region_tiles: Dict[int, List[Tuple[int, int]]] = {}
+        rid = 0
+        for y in range(m.height):
+            if y >= len(m.collision):
+                break
+            row = m.collision[y]
+            for x in range(min(m.width, len(row))):
+                if (x, y) in tile_region or not m.walkable(x, y):
+                    continue
+                q = deque([(x, y)])
+                tile_region[(x, y)] = rid
+                cells = [(x, y)]
+                while q:
+                    cur = q.popleft()
+                    for nxt in self._neighbors(m, cur, avoid=set(), warp_tiles=set()):
+                        if nxt not in tile_region:
+                            tile_region[nxt] = rid
+                            cells.append(nxt)
+                            q.append(nxt)
+                region_tiles[rid] = cells
+                rid += 1
+        cached = {"tile_region": tile_region, "region_tiles": region_tiles}
+        self._region_cache[map_name] = cached
+        return cached
+
+    def region_of(self, map_name: str, xy: Tuple[int, int]) -> Optional[int]:
+        """Region id containing ``xy`` (warp/script tiles fall back to an adjacent walkable tile)."""
+        m = self.maps.get(map_name)
+        if m is None:
+            return None
+        xy = (int(xy[0]), int(xy[1]))
+        r = self.regions(map_name)["tile_region"]
+        if xy in r:
+            return r[xy]
+        best: Optional[Tuple[int, int]] = None
+        for d, (dx, dy) in DIRS.items():
+            for dist in (1, 2):
+                t = (xy[0] + dx * dist, xy[1] + dy * dist)
+                if t in r and (best is None or dist < best[0]):
+                    best = (dist, r[t])
+        return best[1] if best is not None else None
+
+    def _build_region_graph(self) -> Dict[Tuple[str, int], List[RegionEdge]]:
+        if self._region_graph_cache is not None:
+            return self._region_graph_cache
+        graph: Dict[Tuple[str, int], List[RegionEdge]] = {}
+        for map_name, m in self.maps.items():
+            for c in m.connections:
+                for ex in self.border_exits(map_name, c.direction):
+                    src_r = self.region_of(map_name, ex)
+                    bd = self.border_dest(map_name, c.direction, ex)
+                    if src_r is None or bd is None:
+                        continue
+                    dst_r = self.region_of(bd[0], bd[1])
+                    if dst_r is None:
+                        continue
+                    graph.setdefault((map_name, src_r), []).append(
+                        RegionEdge(map_name, src_r, bd[0], dst_r, "border", direction=c.direction))
+            for w in m.warps:
+                if not w.dest_map:
+                    continue
+                src_r = self.region_of(map_name, (w.x, w.y))
+                if src_r is None:
+                    continue
+                dest = self.warp_destination(map_name, w)
+                if dest is None or dest[1] is None:
+                    continue
+                dmap, dxy = dest
+                dst_r = self.region_of(dmap, dxy)
+                if dst_r is None:
+                    continue
+                graph.setdefault((map_name, src_r), []).append(
+                    RegionEdge(map_name, src_r, dmap, dst_r, "warp", warp_xy=(w.x, w.y)))
+        self._region_graph_cache = graph
+        return graph
+
+    def find_region_route(
+        self,
+        from_map: str,
+        from_xy: Optional[Tuple[int, int]],
+        to_map: str,
+        to_xy: Optional[Tuple[int, int]] = None,
+    ) -> Optional[List[RegionEdge]]:
+        """Route on (map, region) nodes from tile ``from_xy`` to ``to_map`` (or ``to_xy``).
+
+        Returns [] when already in a target region, None when no directed route
+        exists (e.g. Route 4 west cannot reach Route 4 east on foot).
+        """
+        if from_map not in self.maps or to_map not in self.maps:
+            return None
+        if from_xy is None:
+            return None
+        key = (from_map, int(from_xy[0]), int(from_xy[1]), to_map,
+               (int(to_xy[0]), int(to_xy[1])) if to_xy is not None else None)
+        if key in self._region_route_cache:
+            return self._region_route_cache[key]
+        start_region = self.region_of(from_map, from_xy)
+        if start_region is None:
+            self._region_route_cache[key] = None
+            return None
+        targets: Set[Tuple[str, int]] = set()
+        if to_xy is not None:
+            tr = self.region_of(to_map, to_xy)
+            if tr is None:
+                self._region_route_cache[key] = None
+                return None
+            targets.add((to_map, tr))
+        else:
+            for rid in self.regions(to_map)["region_tiles"]:
+                targets.add((to_map, rid))
+        start = (from_map, start_region)
+        if start in targets:
+            self._region_route_cache[key] = []
+            return []
+        graph = self._build_region_graph()
+        dist: Dict[Tuple[str, int], int] = {start: 0}
+        prev: Dict[Tuple[str, int], Tuple[Tuple[str, int], RegionEdge]] = {}
+        heap: List[Tuple[int, int, Tuple[str, int]]] = [(0, 0, start)]
+        counter = 1
+        result: Optional[List[RegionEdge]] = None
+        while heap:
+            d, _, cur = heapq.heappop(heap)
+            if d != dist.get(cur):
+                continue
+            if cur in targets:
+                hops: List[RegionEdge] = []
+                while cur != start:
+                    parent_node, e = prev[cur]
+                    hops.append(e)
+                    cur = parent_node
+                hops.reverse()
+                result = hops
+                break
+            for e in graph.get(cur, []):
+                nxt = (e.to_map, e.to_region)
+                nd = d + (1 if e.kind == "border" else 2)
+                if nd < dist.get(nxt, 10 ** 9):
+                    dist[nxt] = nd
+                    prev[nxt] = (cur, e)
+                    counter += 1
+                    heapq.heappush(heap, (nd, counter, nxt))
+        if len(self._region_route_cache) > 512:
+            self._region_route_cache.clear()
+        self._region_route_cache[key] = result
+        return result
 
     # ----- map graph -------------------------------------------------------
     def _edges_from(self, map_name: str) -> List[MapEdge]:

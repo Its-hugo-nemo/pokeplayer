@@ -134,18 +134,31 @@ class NavigateSkill:
                 return SkillOutcome("done", f"arrived at {cur_map}", "nav:arrived", done=True)
             path = world.find_tile_path(cur_map, (st.x, st.y), self.target_xy,
                                         allow_goal_blocked=False, avoid_warps=True)
-            if path is None:
-                return SkillOutcome("failed", f"no local path to {self.target_xy} on {cur_map}", "nav:nopath",
-                                    reason="no_local_path", required_state="route")
-            return self._walk(ctx, path, f"walking to {self.target_xy}")
+            if path is not None:
+                return self._walk(ctx, path, f"walking to {self.target_xy}")
+            # Target tile is in another region of this map (one-way ledges): fall through
+            # to the region route, which may leave the map (e.g. Mt Moon cave) and come
+            # back into the target's region.
 
-        route = world.find_map_route(cur_map, self.target_map)
+        # Region-aware route: nodes are (map, tile region) so a one-way ledge wall or a
+        # cave-linked map cannot produce a route the bot cannot walk (trace #6).
+        route = world.find_region_route(cur_map, (st.x, st.y), self.target_map, self.target_xy)
+        if route is None:
+            return SkillOutcome("failed", f"no static route {cur_map} ({st.x},{st.y}) -> {self.target_map}",
+                                "nav:noroute", reason="no_route", required_state="route")
         if not route:
-            return SkillOutcome("failed", f"no static route {cur_map} -> {self.target_map}", "nav:noroute",
-                                reason="no_route", required_state="route")
+            return SkillOutcome("failed", f"no local path to {self.target_xy} on {cur_map}", "nav:nopath",
+                                reason="no_local_path", required_state="route")
         edge = route[0]
         if edge.kind == "border":
-            exits = world.border_exits(cur_map, edge.direction)
+            exits = []
+            for ex in world.border_exits(cur_map, edge.direction):
+                if world.region_of(cur_map, ex) != edge.from_region:
+                    continue
+                bd = world.border_dest(cur_map, edge.direction, ex)
+                if bd is None or bd[0] != edge.to_map or world.region_of(bd[0], bd[1]) != edge.to_region:
+                    continue
+                exits.append(ex)
             if not exits:
                 return SkillOutcome("failed", f"no passable {edge.direction} border on {cur_map}", "nav:noexit",
                                     reason="no_border_exit", required_state="route")
@@ -781,7 +794,24 @@ class TrainSkill:
         start = (st.x, st.y)
         target, path = ctx.world.nearest_reachable_grass(tmap, start)
         if target is None or path is None:
-            return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "train:nopath")
+            dest = min(grass, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
+            rr = ctx.world.find_region_route(tmap, start, tmap, dest)
+            if rr is None or not rr:
+                return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "train:nopath",
+                                    reason="no_grass_route", required_state="route")
+            if self._nav is None or self._nav.target_map != tmap or self._nav.target_xy != dest:
+                self._nav = NavigateSkill(tmap, dest)
+            return self._nav.step(ctx)
+        if not path:
+            grass_set = set(grass)
+            for dx, dy in DIRS.values():
+                nb = (start[0] + dx, start[1] + dy)
+                if nb in grass_set:
+                    path = [nb]
+                    break
+            if not path:
+                return SkillOutcome("running", f"training in grass at {start}", f"train:grass:{start[0]}:{start[1]}",
+                                    progress=True, state=st)
         self._grass_ticks += 1
         if self._grass_ticks > 400:
             return SkillOutcome("failed", "no training progress", "train:budget")
@@ -859,7 +889,28 @@ class CatchSkill:
         start = (st.x, st.y)
         target, path = ctx.world.nearest_reachable_grass(tmap, start)
         if target is None or path is None:
-            return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "catch:nopath")
+            # No grass reachable in this tile region (one-way ledges): leave the region
+            # through the region graph (e.g. Route 4 west -> Mt Moon cave -> Route 4 east).
+            dest = min(grass, key=lambda t: (abs(t[0] - start[0]) + abs(t[1] - start[1]), t[1], t[0]))
+            rr = ctx.world.find_region_route(tmap, start, tmap, dest)
+            if rr is None:
+                return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "catch:nopath",
+                                    reason="no_grass_route", required_state="route")
+            if self._nav is None or self._nav.target_map != tmap or self._nav.target_xy != dest:
+                self._nav = NavigateSkill(tmap, dest)
+            return self._nav.step(ctx)
+        if not path:
+            # Standing in tall grass already: step to an adjacent grass tile so the
+            # encounter roll keeps happening (an empty walk never advances a frame).
+            grass_set = set(grass)
+            for dx, dy in DIRS.values():
+                nb = (start[0] + dx, start[1] + dy)
+                if nb in grass_set:
+                    path = [nb]
+                    break
+            if not path:
+                return SkillOutcome("running", f"searching grass at {start}", f"catch:grass:{start[0]}:{start[1]}",
+                                    progress=True, state=st)
         status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
         return SkillOutcome("running", f"searching: {detail}", f"catch:walk:{start[0]}:{start[1]}",
                             progress=status in ("ok", "map_changed"), state=ctx.state)
