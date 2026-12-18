@@ -269,10 +269,26 @@ def extract(root: Path, out: Path) -> None:
     # (MB_TALL_GRASS = 2; MB_JUMP_EAST/WEST/NORTH/SOUTH = 0x38..0x3B).
     ledge_behaviors = {0x38: "E", 0x39: "W", 0x3A: "N", 0x3B: "S"}
     attr_cache: dict[str, bytes] = {}
+    # include/fieldmap.h: NUM_METATILES_IN_PRIMARY is 640, not 512.  Metatiles
+    # 512..639 live in the primary tileset; indexing them into the secondary one
+    # read the wrong metatile behaviour and dropped every cave jump ledge
+    # (MtMoon_B2F has 66 MB_JUMP_SOUTH tiles that split/join its regions).
+    NUM_METATILES_IN_PRIMARY = 640
+
+    def _tileset_dir(tileset_const: str) -> str:
+        """Resolve gTileset_<Name> to its data/tilesets/<kind>/ directory name."""
+        base = tileset_const.replace("gTileset_", "")
+        key = base.replace("_", "").lower()
+        for kind in ("primary", "secondary"):
+            d = root / "data" / "tilesets" / kind
+            if d.is_dir():
+                for sub in d.iterdir():
+                    if sub.is_dir() and sub.name.replace("_", "").lower() == key:
+                        return sub.name
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", base).lower()
 
     def _attr_bytes(tileset_const: str, secondary: bool) -> bytes:
-        name = tileset_const.replace("gTileset_", "")
-        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+        snake = _tileset_dir(tileset_const)
         key = ("secondary" if secondary else "primary") + "/" + snake
         if key not in attr_cache:
             sub = "secondary" if secondary else "primary"
@@ -304,12 +320,12 @@ def extract(root: Path, out: Path) -> None:
                 off = (y * w + x) * 2
                 word = blob[off] | (blob[off + 1] << 8)
                 meta = word & 0x3FF
-                if meta < 512:
+                if meta < NUM_METATILES_IN_PRIMARY:
                     attrs = prim
                     idx = meta
                 else:
                     attrs = sec
-                    idx = meta - 512
+                    idx = meta - NUM_METATILES_IN_PRIMARY
                 behavior = 0
                 if attr_bytes_len := len(attrs):
                     if (idx + 1) * 4 <= attr_bytes_len:
