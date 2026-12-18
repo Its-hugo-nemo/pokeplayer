@@ -1082,9 +1082,6 @@ class CatchSkill:
         if not any(b.qty > 0 for b in st.bag.poke_balls):
             return SkillOutcome("blocked", "no Poke Balls", "catch:noballs",
                                 reason="no_poke_balls", required_state="poke_balls")
-        if len([p for p in st.party if not getattr(p, "is_egg", False)]) >= 6:
-            return SkillOutcome("blocked", "party full", "catch:partyfull",
-                                reason="party_full", required_state="party_full")
         tmap = self._resolve_map(ctx)
         if not tmap:
             return SkillOutcome("failed", "no reachable grass map", "catch:nomap")

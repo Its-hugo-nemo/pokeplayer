@@ -563,6 +563,13 @@ def commander_digest(
         facts["poke_balls"] = balls
     except Exception:
         pass
+    try:
+        pc = len([p for p in (getattr(state, "party", None) or []) if not getattr(p, "is_egg", False)])
+        facts["party_count"] = pc
+        facts["party_full"] = pc >= 6
+        facts["full_party_catches_go_to_pc"] = True
+    except Exception:
+        pass
 
     goals: Dict[str, Any] = {}
     try:

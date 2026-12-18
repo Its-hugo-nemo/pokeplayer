@@ -137,6 +137,22 @@ def test_synthetic_cave_encounter_tiles_and_skills_walk_floor():
     assert len(drv.actions) >= 3
 
 
+def test_full_party_catch_is_not_blocked():
+    w = _synthetic_cave_world()
+    st = make_state(map_name="Cave_Floor", x=2, y=2,
+                    party=[make_mon(level=10 + i) for i in range(6)])
+    st.bag = BagState(poke_balls=[BagPocketItem(item_id=4, name="Poke Ball", qty=5)])
+    drv = FakeWorldDriver(w, st)
+    ledger = ProgressLedger.from_state(st, w, extra={"dex_owned": set()})
+    ctx = SkillContext(drv, w)
+    ctx.state = st
+    ctx.ledger = ledger
+    out = CatchSkill("Cave_Floor", species_id=41).step(ctx)
+    assert out.status != "blocked", out
+    assert out.action_key != "catch:partyfull"
+    assert out.detail != "party full"
+
+
 def test_mt_moon_b2f_real_pack_encounter_tiles_and_planner():
     enc = WORLD.encounter_tiles("MtMoon_B2F")
     assert enc, "MtMoon_B2F has land_mons encounters and must yield floor tiles"
