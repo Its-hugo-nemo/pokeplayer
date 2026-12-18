@@ -723,73 +723,43 @@ class ShopSkill:
         self._nav: Optional[NavigateSkill] = None
         self._done_items = 0
 
-    @staticmethod
-    def _item_price(ctx: SkillContext, item_id: int) -> int:
-        price_info = getattr(ctx.rom_ref, "items", {}).get(item_id) if ctx.rom_ref is not None else None
-        return int(getattr(price_info, "price", 0) or 0) if price_info is not None else 0
-
-    def _exit_if_open(self, ctx: SkillContext, st: GameStateV2) -> GameStateV2:
-        if st.ui_screen == "BUY_MENU":
-            res = ctx.fsm("shop").exit_shop()
-            ctx.state = res.state
-            return res.state
-        return st
-
     def step(self, ctx: SkillContext) -> SkillOutcome:
         """Advance the shop skill; postcondition: money decreases by price*qty and pocket item quantity increases, or refused."""
         st = ctx.state
         assert st is not None
         if st.in_battle:
             return SkillOutcome("running", "battle interrupts shopping", "shop:battle")
+        if st.ui_screen == "BUY_MENU":
+            # The runner hands BUY_MENU (and its quantity/confirm boxes) to the owning
+            # skill: the old "waiting for overworld" guard left the buy menu open while
+            # the generic modal handler A-mashed it for 5700 steps.
+            return self._step_buy_menu(ctx, st)
         if self._nav is None:
             self._nav = NavigateSkill(self.map_name)
-
-        if self._done_items >= len(self.purchases):
-            st = self._exit_if_open(ctx, st)
-            if st.ui_screen == "OVERWORLD":
-                return SkillOutcome("done", "purchases complete", "shop:done", progress=True, done=True, state=st)
-            return SkillOutcome("running", f"leaving shop ({st.ui_screen})", "shop:exit", state=st)
-
-        item_id, qty = self.purchases[self._done_items]
-        price = self._item_price(ctx, item_id)
-        money = int(st.progression.money)
-        # Affordability is a precondition, not a purchase attempt: with $196 cash
-        # and a $200 Poke Ball, qty=max(1, 196//200)=1 still entered the mart,
-        # hit "You don't have enough money.", and the BUY_MENU stale dialogue
-        # looped A forever.  Refuse cleanly before walking/opening the shop and
-        # leave any already-open buy menu.
-        if price > 0 and money < price:
-            st = self._exit_if_open(ctx, st)
-            return SkillOutcome(
-                "failed",
-                f"cannot afford item_id {item_id}: price {price}, money {money}",
-                f"shop:insufficient:{item_id}",
-                reason="insufficient_money", required_state="money", state=st,
-            )
-
         if st.map_name != self.map_name:
             return self._nav.step(ctx)
-        if st.ui_screen != "BUY_MENU" and (st.ui_screen != "OVERWORLD" or st.field_locked):
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
             return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "shop:ui")
+        if self._done_items >= len(self.purchases):
+            return SkillOutcome("done", "purchases complete", "shop:done", progress=True, done=True)
         m = ctx.world.map(self.map_name)
         clerks = [o for o in (m.objects if m else []) if "CLERK" in o.graphics.upper() or "clerk" in o.script.lower()]
         if not clerks:
             return SkillOutcome("failed", f"no clerk on {self.map_name}", "shop:noclerk")
         clerk = clerks[0]
+        adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), (clerk.x, clerk.y), avoid_warps=True,
+                                         avoid=_visible_object_avoid(st, ctx.world))
+        if adj is None:
+            return SkillOutcome("failed", f"clerk unreachable on {self.map_name}", "shop:nopath")
+        path, face = adj
+        if path:
+            status, moved, _n, detail = _walk_tiles(ctx, path, limit=8)
+            return SkillOutcome("running", f"walking to clerk: {detail}", f"shop:walk:{st.x}:{st.y}",
+                                progress=status in ("ok", "map_changed"), state=ctx.state)
+        if st.facing != face:
+            _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+            ctx.state = s2
         if st.ui_screen != "BUY_MENU":
-            adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), (clerk.x, clerk.y), avoid_warps=True,
-                                             avoid=_visible_object_avoid(st, ctx.world))
-            if adj is None:
-                return SkillOutcome("failed", f"clerk unreachable on {self.map_name}", "shop:nopath")
-            path, face = adj
-            if path:
-                status, moved, _n, detail = _walk_tiles(ctx, path, limit=8)
-                return SkillOutcome("running", f"walking to clerk: {detail}", f"shop:walk:{st.x}:{st.y}",
-                                    progress=status in ("ok", "map_changed"), state=ctx.state)
-            if st.facing != face:
-                _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
-                ctx.state = s2
-                st = s2
             res = ctx.fsm("shop").open_buy_menu_facing_clerk()
             ctx.state = res.state
             s2 = res.state
@@ -798,15 +768,21 @@ class ShopSkill:
             if s2.ui_screen != "BUY_MENU":
                 return SkillOutcome("failed", f"could not open buy menu: {res.detail}", "shop:openfail", state=s2)
             return SkillOutcome("running", "BUY_MENU open", "shop:opened", progress=True, state=s2)
+        return self._step_buy_menu(ctx, st)
 
-        st = ctx.driver.decoder.read_state()
+    def _step_buy_menu(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        """Buy the next pending purchase from an open BUY_MENU, then exit when done."""
+        if self._done_items >= len(self.purchases):
+            res = ctx.fsm("shop").exit_shop()
+            ctx.state = res.state
+            return SkillOutcome("done" if res.ok else "running", res.detail, "shop:exit", progress=res.ok,
+                                done=res.ok, state=res.state)
+        item_id, qty = self.purchases[self._done_items]
+        price_info = getattr(ctx.rom_ref, "items", {}).get(item_id) if ctx.rom_ref is not None else None
+        price = int(getattr(price_info, "price", 0) or 0) if price_info is not None else 0
+        money = int(st.progression.money)
         if price > 0:
-            qty = min(qty, 10, int(st.progression.money) // price)
-            if qty < 1:
-                st = self._exit_if_open(ctx, st)
-                return SkillOutcome("failed", f"cannot afford item_id {item_id}: price {price}, money {st.progression.money}",
-                                    f"shop:insufficient:{item_id}", reason="insufficient_money",
-                                    required_state="money", state=st)
+            qty = max(1, min(qty, 10, money // price))
         res = ctx.fsm("shop").buy_item(item_id, qty)
         ctx.state = res.state
         if res.ok:
