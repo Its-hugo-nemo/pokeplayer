@@ -70,7 +70,12 @@ def _dir_between(a: Tuple[int, int], b: Tuple[int, int]) -> str:
 
 
 def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8) -> Tuple[str, int, int, str]:
-    """Walk up to ``limit`` tiles.  Returns (status, moved, new_tiles, detail)."""
+    """Walk up to ``limit`` path steps (1-tile walks or 2-tile ledge jumps).
+
+    Postcondition: driver position advances along ``tiles`` (emitting
+    ``PathStep(..., is_ledge=True)`` for 2-tile ledge jumps) or stops on
+    battle, map change, field lock, or blocker.
+    """
     from ..semantic_atlas import PathStep
     moved = 0
     for tile in tiles[:limit]:
@@ -81,8 +86,9 @@ def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8)
         if st.ui_screen != "OVERWORLD" or st.field_locked:
             return "interrupt", moved, 0, f"interrupted on {st.ui_screen}"
         cur = (st.x, st.y)
-        direction = _dir_between(cur, tile)
-        res = ctx.driver.walk_step(PathStep(direction, tile))
+        cur_map = ctx.world.map(st.map_name) if ctx.world is not None else None
+        direction, is_ledge = World.step_between(cur, tile, cur_map)
+        res = ctx.driver.walk_step(PathStep(direction, tile, is_ledge=is_ledge))
         ctx.state = res.state
         st = res.state
         if res.reason == "BATTLE_STARTED":
@@ -129,20 +135,24 @@ class NavigateSkill:
             path = world.find_tile_path(cur_map, (st.x, st.y), self.target_xy,
                                         allow_goal_blocked=False, avoid_warps=True)
             if path is None:
-                return SkillOutcome("failed", f"no local path to {self.target_xy} on {cur_map}", "nav:nopath")
+                return SkillOutcome("failed", f"no local path to {self.target_xy} on {cur_map}", "nav:nopath",
+                                    reason="no_local_path", required_state="route")
             return self._walk(ctx, path, f"walking to {self.target_xy}")
 
         route = world.find_map_route(cur_map, self.target_map)
         if not route:
-            return SkillOutcome("failed", f"no static route {cur_map} -> {self.target_map}", "nav:noroute")
+            return SkillOutcome("failed", f"no static route {cur_map} -> {self.target_map}", "nav:noroute",
+                                reason="no_route", required_state="route")
         edge = route[0]
         if edge.kind == "border":
             exits = world.border_exits(cur_map, edge.direction)
             if not exits:
-                return SkillOutcome("failed", f"no passable {edge.direction} border on {cur_map}", "nav:noexit")
+                return SkillOutcome("failed", f"no passable {edge.direction} border on {cur_map}", "nav:noexit",
+                                    reason="no_border_exit", required_state="route")
             best = self._nearest_exit(world, cur_map, (st.x, st.y), exits)
             if best is None:
-                return SkillOutcome("failed", f"no path to {edge.direction} border tile on {cur_map}", "nav:noexitpath")
+                return SkillOutcome("failed", f"no path to {edge.direction} border tile on {cur_map}", "nav:noexitpath",
+                                    reason="no_border_path", required_state="route")
             path, exit_xy = best
             if path:
                 out = self._walk(ctx, path, f"walking to {edge.direction} exit {exit_xy}")
@@ -186,7 +196,8 @@ class NavigateSkill:
                 path = adj[0] if adj is not None else None
                 facing = adj[1] if adj is not None else None
             if path is None:
-                return SkillOutcome("failed", f"warp {warp_xy} unreachable on {cur_map}", "nav:warpnopath")
+                return SkillOutcome("failed", f"warp {warp_xy} unreachable on {cur_map}", "nav:warpnopath",
+                                    reason="no_warp_path", required_state="route")
             if path:
                 out = self._walk(ctx, path, f"walking to warp {warp_xy} on {cur_map}")
                 st2 = ctx.state
