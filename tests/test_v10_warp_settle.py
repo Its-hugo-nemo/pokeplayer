@@ -80,8 +80,10 @@ def test_trigger_warp_fails_typed_route_after_presses():
     assert out.reason == "warp_failed"
     assert out.required_state == "route"
     # Closed-loop warp trigger tries A and all four directions before giving
-    # up (FRLG stairs only warp on the staircase direction, e.g. DOWN).
-    assert driver.taps == ["A", "DOWN", "UP", "LEFT", "RIGHT"]
+    # up, then retries each direction with a real walking hold (a 5-frame tap on
+    # a new facing only turns; it does not step — p1m).
+    assert driver.taps[:5] == ["A", "DOWN", "UP", "LEFT", "RIGHT"]
+    assert sorted(driver.taps[5:]) == ["DOWN", "LEFT", "RIGHT", "UP"]
 
 
 def test_planner_route_failure_has_no_prerequisite_task():

@@ -12,6 +12,12 @@ from tests.v10_fixtures import make_battle_state, make_mon, make_state
 WORLD = World.load()
 
 
+class _DriverConfig:
+    """Minimal V3Config surface read by skills (held-direction warp retry)."""
+    walk_hold_frames = 12
+    walk_release_frames = 4
+
+
 class ScriptedDriver:
     """Fake driver where decoder.read_state() yields a configurable state sequence."""
 
@@ -27,6 +33,7 @@ class ScriptedDriver:
         self.taps: List[str] = []
         self.frames_advanced = 0
         self.bus = None
+        self.config = _DriverConfig()
 
         class _Dec:
             def __init__(self, outer: ScriptedDriver) -> None:
