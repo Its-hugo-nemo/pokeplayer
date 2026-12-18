@@ -225,6 +225,14 @@ class Planner:
             return None
         req = str(failure.get("required_state") or "")
         reason = str(failure.get("reason") or "")
+        if req == "route":
+            # Navigate found no walkable path from the current map region to the
+            # task target (one-way ledges / cave-linked map regions).  There is no
+            # generic prerequisite task for a missing route: the runner keys the
+            # retry budget on the map (not the tile) so a stalled position cannot
+            # reset it, skips the task there, and picks the next candidate or
+            # emits the bounded paused diagnostic.
+            return None
         if req in ("heal", "pp_zero", "party_fainted") or reason == "party_needs_healing":
             heal_map = self.world.heal_map_for(state.map_name or ledger.map_name) or ""
             return Task("heal", (("map", heal_map),))

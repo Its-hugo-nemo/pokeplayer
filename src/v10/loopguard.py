@@ -206,8 +206,17 @@ class LoopGuard:
         if row is None:
             return True
         if condition_fp and row.condition_fp and row.condition_fp != condition_fp:
-            self._failures.pop(key, None)
-            return True
+            same_map = False
+            if row.required_state == "route" and row.condition_fp.startswith("map:"):
+                # Route failures are keyed on the map ("map:<name>") while the caller
+                # passes the tile-level state fingerprint (ui|map|x,y|...): stay blocked
+                # while the map matches, clear the row only after leaving the map.
+                parts = str(condition_fp).split("|")
+                cur_map = parts[1] if len(parts) > 1 else str(condition_fp)
+                same_map = row.condition_fp == f"map:{cur_map}"
+            if not same_map:
+                self._failures.pop(key, None)
+                return True
         if (self._step - row.step) >= self.task_retry_cooldown_steps:
             self._failures.pop(key, None)
             return True

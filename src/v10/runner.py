@@ -800,11 +800,17 @@ class EngineV10:
             self.record_outcome({"event": "task_fail", "task": task.label, "detail": out.detail,
                                  "status": out.status, "reason": out.reason,
                                  "required_state": out.required_state})
+            # A missing route (one-way ledges, multi-region maps: trace #6) is a property
+            # of the current map region, not of the exact tile: key the retry budget on
+            # the map so walking in place cannot reset it and re-issue the same task.
+            fail_condition_fp = (
+                f"map:{st.map_name}" if out.required_state == "route" else state_fp
+            )
             guard_dec = self._drop_task(
                 f"{out.status}: {out.detail}", fail=True,
                 required_state=out.required_state,
                 failure_reason=out.reason or out.action_key or out.status,
-                state_fp=state_fp,
+                state_fp=fail_condition_fp,
             )
             return self._tick_tail(
                 st, "running" if guard_dec.allow else "stalled",

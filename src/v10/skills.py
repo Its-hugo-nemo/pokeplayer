@@ -266,37 +266,56 @@ class NavigateSkill:
             return SkillOutcome("running", f"{label}: at {last}", key, progress=rented, state=st)
         return SkillOutcome("running", f"{label}: {moved} tile(s)", key, progress=rented, state=st)
 
+    WARP_SETTLE_FRAMES = 90
+    WARP_PRESS_SETTLE_FRAMES = 70
+
+    @staticmethod
+    def _warp_transitioning(s: GameStateV2) -> bool:
+        """True once the screen left the stable overworld (fade, menu, dialogue, battle)."""
+        return bool(s.in_battle) or s.ui_screen != "OVERWORLD" or bool(s.field_locked)
+
+    def _warp_outcome(self, ctx: SkillContext, cur_map: str, warp_xy: Tuple[int, int],
+                      st2: GameStateV2) -> SkillOutcome:
+        ctx.state = st2
+        prog = st2.map_name == self.target_map
+        return SkillOutcome("done" if prog and self.target_xy is None else "running",
+                            f"warped to {st2.map_name}", f"nav:warp:{cur_map}:{warp_xy}",
+                            progress=True, state=st2, done=prog and self.target_xy is None)
+
     def _trigger_warp(self, ctx: SkillContext, cur_map: str, warp_xy: Tuple[int, int]) -> SkillOutcome:
+        """Walk-triggered warp settle: wait out the fade, never fail mid-transition.
+
+        FRLG warp fades take ~60-90 frames; the old 30-frame wait declared ``warpfail``
+        while the game was already fading (ui_screen OTHER_MENU), the next tick changed
+        maps anyway, and the planner re-issued the same task forever (trace #6).
+        """
         st = ctx.state
         assert st is not None
         before = (st.map_group, st.map_num)
-        # Try facing directions into the tile, then A; settle warps.
-        ok, st2 = ctx.driver.wait_until(
-            lambda s: (s.map_group, s.map_num) != before or s.in_battle,
-            max_frames=30,
-        )
+
+        def _changed(s: GameStateV2) -> bool:
+            return (s.map_group, s.map_num) != before or self._warp_transitioning(s)
+
+        _, st2 = ctx.driver.wait_until(_changed, max_frames=self.WARP_SETTLE_FRAMES)
         if (st2.map_group, st2.map_num) != before:
+            return self._warp_outcome(ctx, cur_map, warp_xy, st2)
+        if self._warp_transitioning(st2):
+            # Fade/menu/dialogue began: progress, and let the runner's overworld-screen
+            # handler finish it; the map change is observed on a later tick.
             ctx.state = st2
-            prog = st2.map_name == self.target_map
-            return SkillOutcome("done" if prog and self.target_xy is None else "running",
-                                f"warped to {st2.map_name}", f"nav:warp:{cur_map}:{warp_xy}", progress=True,
-                                state=st2, done=prog and self.target_xy is None)
-        if st2.in_battle:
-            ctx.state = st2
-            return SkillOutcome("running", "battle started at warp", "nav:warpbattle", progress=True, state=st2)
+            return SkillOutcome("running", f"warp transition on {cur_map} ({st2.ui_screen})",
+                                f"nav:warpsettle:{cur_map}:{warp_xy}", progress=True, state=st2)
         for btn in ("A", "UP"):
-            _, st3 = ctx.driver.tap_button(btn, max_frames=45)
+            _, st3 = ctx.driver.tap_button(btn, predicate=_changed,
+                                           max_frames=self.WARP_PRESS_SETTLE_FRAMES)
             if (st3.map_group, st3.map_num) != before:
+                return self._warp_outcome(ctx, cur_map, warp_xy, st3)
+            if self._warp_transitioning(st3):
                 ctx.state = st3
-                prog = st3.map_name == self.target_map
-                return SkillOutcome("done" if prog and self.target_xy is None else "running",
-                                    f"warped to {st3.map_name}",
-                                    f"nav:warp:{cur_map}:{warp_xy}", progress=True, state=st3,
-                                    done=prog and self.target_xy is None)
-            if st3.in_battle:
-                ctx.state = st3
-                return SkillOutcome("running", "battle started at warp", "nav:warpbattle", progress=True, state=st3)
-        return SkillOutcome("failed", f"warp at {warp_xy} did not transition", f"nav:warpfail:{cur_map}:{warp_xy}")
+                return SkillOutcome("running", f"warp transition on {cur_map} ({st3.ui_screen})",
+                                    f"nav:warpsettle:{cur_map}:{warp_xy}", progress=True, state=st3)
+        return SkillOutcome("failed", f"warp at {warp_xy} did not transition", f"nav:warpfail:{cur_map}:{warp_xy}",
+                            reason="warp_failed", required_state="route")
 
 
 class BattleSkill:
