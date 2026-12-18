@@ -14,3 +14,7 @@ roms/*.ss*
 *.ss*
 .venv/
 venv/
+
+tests/fixtures/**/_autosave_copy.ss1
+!tests/fixtures/battle_start/*.ss1
+
