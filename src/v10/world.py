@@ -366,7 +366,12 @@ class World:
             if m.direction_blocked(cx, cy, d):
                 continue
             nx, ny = cx + dx, cy + dy
-            if m.in_bounds(nx, ny) and (nx, ny) not in avoid and (nx, ny) not in warp_tiles:
+            # Engine rule (IsMetatileDirectionallyImpassable): the target tile also
+            # refuses entry when its MB_IMPASSABLE_* flag names the OPPOSITE direction
+            # (e.g. stepping DOWN onto a row-14 MB_IMPASSABLE_NORTH tile is blocked).
+            target_refuses = m.direction_blocked(nx, ny, OPPOSITE[d])
+            if (m.in_bounds(nx, ny) and (nx, ny) not in avoid and (nx, ny) not in warp_tiles
+                    and not target_refuses):
                 if (nx, ny) == goal:
                     if goal_ok:
                         yield (nx, ny)

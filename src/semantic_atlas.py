@@ -30,6 +30,7 @@ DIRS: Dict[str, Tuple[int, int]] = {
     "LEFT": (-1, 0),
     "RIGHT": (1, 0),
 }
+OPP_DIRS: Dict[str, str] = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
 BORDER_DIR_TO_STEP: Dict[str, str] = {
     "NORTH": "UP",
     "SOUTH": "DOWN",
@@ -867,6 +868,10 @@ class SemanticAtlas:
                     out.append(PathStep(direction=dname, target_xy=(lx, ly), is_ledge=True))
                 continue
 
+            # MB_IMPASSABLE_* target-side rule: a tile whose flag names the OPPOSITE
+            # direction refuses entry (stepping DOWN onto a MB_IMPASSABLE_NORTH tile).
+            if OPP_DIRS[dname] in nt.blocked_dirs:
+                continue
             if (nx, ny) in solid_coords:
                 continue
             if (nx, ny) in avoid_warps and (nx, ny) != goal:

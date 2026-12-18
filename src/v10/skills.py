@@ -13,7 +13,7 @@ from ..contracts import GameStateV2
 from .ledger import ProgressLedger
 from .loopguard import LoopGuard
 from .planner import Task, party_needs_healing
-from .world import DIRS, World, WorldMap
+from .world import DIRS, OPPOSITE, World, WorldMap
 from .battle_policy import choose_battle_action
 
 
@@ -160,11 +160,14 @@ def _walk_tiles(ctx: SkillContext, tiles: List[Tuple[int, int]], limit: int = 8)
             # Remember the blocking tile for this map: the static pack can mark it
             # walkable while a live NPC/remaining object stands there (fossil
             # corridor on Mt Moon B2F, scientist NPCs). Later paths avoid it.
-            # A one-way MB_IMPASSABLE_* edge blocks leaving the current tile;
+            # A one-way MB_IMPASSABLE_* edge blocks leaving the current tile (flag ==
+            # travel direction) or entering the target (flag == opposite direction);
             # the destination tile itself is fine. Do not poison it in the world.
-            if cur_map is None or not cur_map.direction_blocked(cur[0], cur[1], direction):
-                if ctx.world is not None:
-                    ctx.world.note_blocked(st.map_name, (int(tile[0]), int(tile[1])))
+            dir_blocked = cur_map is not None and (
+                cur_map.direction_blocked(cur[0], cur[1], direction)
+                or cur_map.direction_blocked(tile[0], tile[1], OPPOSITE[direction]))
+            if not dir_blocked and ctx.world is not None:
+                ctx.world.note_blocked(st.map_name, (int(tile[0]), int(tile[1])))
             return "blocked", moved, 0, f"blocked walking {direction} to {tile} at ({st.x},{st.y})"
         moved += 1
     return "ok", moved, 0, f"walked {moved} tile(s)"

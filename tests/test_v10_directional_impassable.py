@@ -53,6 +53,34 @@ class DirectionalImpassableTests(unittest.TestCase):
         self.assertIn((0, 1), nb)
         self.assertIn((2, 1), nb)
 
+    def test_target_tile_opposite_flag_blocks_entry(self) -> None:
+        """Engine also refuses ENTERING a tile whose flag names the opposite direction.
+
+        IsMetatileDirectionallyImpassable checks the target metatile's behavior with
+        the opposite-direction blocked func: stepping DOWN onto a MB_IMPASSABLE_NORTH
+        tile (row 14 on MtMoon_B2F) is refused even though the tile is "walkable".
+        """
+        world = World.load()
+        m = world.map("MtMoon_B2F")
+        assert m is not None
+        # Every barrier tile on row 14 x27..34 is closed to the cell directly above it
+        # and refuses leaving upward itself.
+        for x in range(27, 35):
+            from_above = set(World._neighbors(m, (x, 13), avoid=set(), warp_tiles=set()))
+            self.assertNotIn((x, 14), from_above, f"DOWN into barrier allowed at x={x}")
+            from_below = set(World._neighbors(m, (x, 14), avoid=set(), warp_tiles=set()))
+            self.assertNotIn((x, 13), from_below, f"UP off barrier allowed at x={x}")
+        # A path that goes around via the open column x=26 still works.
+        path = world.find_tile_path("MtMoon_B2F", (26, 13), (30, 15))
+        self.assertIsNotNone(path)
+        assert path is not None
+        cur = (26, 13)
+        for nxt in path:
+            if nxt[0] == cur[0] and nxt[1] == cur[1] + 1 and cur[1] == 13 and 27 <= cur[0] <= 34:
+                self.fail(f"path steps DOWN into barrier {cur} -> {nxt}")
+            cur = nxt
+        self.assertEqual(cur, (30, 15))
+
 
 if __name__ == "__main__":
     unittest.main()
