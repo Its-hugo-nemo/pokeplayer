@@ -1475,6 +1475,33 @@ class NamingFSM:
                 return True, st
         return False, st
 
+    def _dismiss_sent_to_pc_message(self, max_taps: int = 12) -> Tuple[bool, GameStateV2]:
+        """Dismiss the full-party "transferred to Someone's PC" message on the naming screen.
+
+        In FRLG (naming_screen.c MainState_PressedOKButton) confirming the nickname while
+        the party is already full keeps the naming screen up in
+        STATE_WAIT_SENT_TO_PC_MESSAGE (not STATE_HANDLE_INPUT, so ``naming_ready`` is
+        False) and prints a multi-page "X was transferred to Someone's PC." text box
+        (DisplaySentToPCMessage / MainState_WaitSentToPCMessage). Each page needs an A
+        press after printing; only an A press on the final page transitions to
+        STATE_FADE_OUT and closes the screen. A single tap fired while the text printer
+        is still active is swallowed (it only speeds up the print), so a fixed
+        one-or-two-tap sequence strands the screen in that state forever -- which is
+        exactly what the full-party PC-overflow catch loop did after the "allow
+        catching with a full party" change. Tap A repeatedly (bounded) until the
+        screen leaves NAMING.
+        """
+        st = self._read()
+        for _ in range(max_taps):
+            if st.ui_screen != "NAMING":
+                return True, st
+            ok, st = self.driver.tap_button(
+                "A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=70
+            )
+            if ok or st.ui_screen != "NAMING":
+                return True, st
+        return False, st
+
     def enter_name(self, name: str) -> MenuResult:
         name = "".join(ch for ch in str(name or "") if self.locate_char(ch) is not None)
         if not name:
@@ -1488,6 +1515,20 @@ class NamingFSM:
             max_frames=300,
         )
         if not ok:
+            # A naming screen stuck non-ready can be the post-confirm full-party
+            # "transferred to Someone's PC." message state (STATE_WAIT_SENT_TO_PC_MESSAGE);
+            # the typed name was already saved before that box appeared. Recover by
+            # dismissing the pages instead of failing the tick forever.
+            if st.ui_screen == "NAMING" and not bool(getattr(st, "naming_ready", False)):
+                pending_name = str(getattr(st, "naming_text", "") or "").strip()
+                cleared, cleared_st = self._dismiss_sent_to_pc_message()
+                if cleared or cleared_st.ui_screen != "NAMING":
+                    return MenuResult(
+                        True, "OK",
+                        f"Dismissed post-confirm PC-transfer message; '{pending_name}' was already confirmed.",
+                        cleared_st,
+                    )
+                st = cleared_st
             return self._fail("naming screen never became input-ready.", st)
 
         max_chars = int(getattr(st, "naming_max_chars", 10) or 10)
@@ -1614,9 +1655,23 @@ class NamingFSM:
             return self._fail("START did not move the cursor to OK.", st)
 
         ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=120)
-        if not ok:
-            # Caught mon with a full party shows the "sent to PC" text box first.
-            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=240)
+        if not ok and st.ui_screen == "NAMING":
+            if bool(getattr(st, "naming_ready", False)):
+                # The OK press was dropped while input was still live; re-press A only
+                # when the cursor is still on the OK button (A anywhere else types a char).
+                cols = NAMING_PAGE_COLS.get(st.naming_page, 8)
+                if st.naming_cursor_x == cols and st.naming_cursor_y == 2:
+                    ok, st = self.driver.tap_button(
+                        "A", predicate=lambda s: s.ui_screen != "NAMING", max_frames=120
+                    )
+            if not ok and st.ui_screen == "NAMING" and not bool(getattr(st, "naming_ready", False)):
+                # Full party: FRLG keeps the naming screen up in
+                # STATE_WAIT_SENT_TO_PC_MESSAGE printing the multi-page "X was
+                # transferred to Someone's PC." box. It takes repeated A presses
+                # (one per page after printing; a tap fired mid-print is swallowed).
+                ok, st = self._dismiss_sent_to_pc_message()
+        if not ok and st.ui_screen != "NAMING":
+            ok = True
         if not ok:
             return MenuResult(False, "TIMEOUT", f"name '{name}' typed but naming screen did not close.", st)
 
