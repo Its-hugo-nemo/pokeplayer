@@ -108,6 +108,7 @@ class NavigateSkill:
         self.max_tiles_per_step = max_tiles_per_step
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance one navigation step toward the target map; postcondition: position or map advances along the static route, or the step is reported blocked."""
         st = ctx.state
         assert st is not None
         if not st.in_game:
@@ -314,6 +315,7 @@ class BattleSkill:
         self._steps = 0
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Execute one battle step; postcondition: advances RAM battle state or records heal/action failure."""
         st = ctx.state
         assert st is not None
         if not st.in_battle or st.battle is None:
@@ -373,7 +375,7 @@ class BattleSkill:
         if tool == "battle_use_item":
             active = self._active_mon(new_state) or self._active_mon(st)
             hp = int(getattr(active, "hp", 0)) if active is not None else 0
-            if self._last_heal_hp is not None and hp <= self._last_heal_hp:
+            if not ok or (self._last_heal_hp is not None and hp <= self._last_heal_hp):
                 self.heal_fail += 1
             else:
                 self.heal_fail = 0
@@ -458,6 +460,7 @@ class HealSkill:
         self._nav: Optional[NavigateSkill] = None
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance the heal skill; postcondition: party HP and status restored in RAM, or blocked/failed with a reason."""
         st = ctx.state
         assert st is not None
         if not st.in_game or st.in_battle:
@@ -519,6 +522,7 @@ class ShopSkill:
         self._done_items = 0
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance the shop skill; postcondition: money decreases by price*qty and pocket item quantity increases, or refused."""
         st = ctx.state
         assert st is not None
         if st.in_battle:
@@ -594,6 +598,7 @@ class ChallengeSkill:
         self.talks = 0
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance the challenge skill; postcondition: a trainer battle starts (in_battle) or the dialogue advances."""
         st = ctx.state
         assert st is not None
         ledger = ctx.ledger
@@ -650,6 +655,7 @@ class ExploreSkill:
         self._nav = NavigateSkill(map_name)
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance exploration; postcondition: new map or frontier tiles visited (atlas grows), or reports blocked."""
         st = ctx.state
         assert st is not None
         if st.map_name == self.map_name and st.ui_screen == "OVERWORLD" and not st.in_battle:
@@ -690,6 +696,7 @@ class TrainSkill:
         return self._train_map
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance training; postcondition: party EXP/level rises or the active battle takes over the step."""
         st = ctx.state
         assert st is not None
         if st.in_battle:
@@ -761,6 +768,7 @@ class CatchSkill:
         return self.map_name
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
+        """Advance the catch skill; postcondition: target species owned in the ledger (catch verified) or failed/blocked."""
         st = ctx.state
         assert st is not None
         ledger = ctx.ledger

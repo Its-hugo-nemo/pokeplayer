@@ -24,6 +24,14 @@ from .skills import (
 from .world import World
 
 _CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")
+_CHOICE_TOKEN_RE = re.compile(
+    r"\b(?:yes|no|buy|sell|learn|forget|delete|withdraw|deposit|nickname|switch|choose|which|about to use|will you)\b",
+    re.IGNORECASE,
+)
+_CHOICE_MENU_RE = re.compile(
+    r"(?:\byes\b.*\bno\b|\bbuy\b.*\bsell\b|\bwithdraw\b.*\bdeposit\b)",
+    re.IGNORECASE | re.DOTALL,
+)
 SETTLE_READS = 3
 SETTLE_MAX_FRAMES = 20
 TEXTBOX_SETTLE_MAX_FRAMES = 75
@@ -112,6 +120,7 @@ class EngineV10:
         self._prev_state_fp: Optional[str] = None
         self._last_checkpoint_step = -10 ** 9
         self._stall_alerts = 0
+        self._choice_probe_a = False
         self._overworld_no_change_presses = 0
         self._battle_text_no_change_presses = 0
         self._battle_escape_count = 0
@@ -389,10 +398,21 @@ class EngineV10:
 
     @staticmethod
     def _dialogue_is_choice(text: str) -> bool:
-        return bool(re.search(r"\?|yes|no\b", (text or "").lower())) and "what will" not in (text or "").lower()
+        """Return True only for explicit choice/menu prompts (read-only RAM dialogue check).
+
+        A bare '?' in rhetorical NPC narration must not classify as a choice prompt;
+        requires an explicit choice token AND either a trailing '?' or an explicit
+        menu-pair prompt, excluding battle move prompts ('what will ... do?').
+        """
+        low = (text or "").strip().lower()
+        if not low or "what will" in low:
+            return False
+        if not _CHOICE_TOKEN_RE.search(low):
+            return False
+        return low.endswith("?") or bool(_CHOICE_MENU_RE.search(low))
 
     def _advance_overworld_screen(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
-        """Deterministic handling for non-battle modal screens."""
+        """Deterministic handling for non-battle modal screens; postcondition: advances RAM screen/dialogue or emits bounded stall."""
         if state.ui_screen == "EVOLUTION":
             ok, st = self.driver.wait_until(lambda s: s.ui_screen != "EVOLUTION", max_frames=240)
             for _ in range(8):
@@ -431,8 +451,13 @@ class EngineV10:
             before = (state.ui_screen, state.dialogue or "")
             key = f"overworld_screen:{state.ui_screen}:{(state.dialogue or '')[:40]}"
 
-            if not is_choice:
-                # Non-choice text box: never gated by LoopGuard and never presses B.
+            probe_a = is_choice and self._choice_probe_a
+            if probe_a:
+                self._choice_probe_a = False
+
+            if not is_choice or probe_a:
+                # Non-choice text box (or bounded A-probe after choice stall):
+                # never gated by LoopGuard and never presses B.
                 # Tap A, then wait up to TEXTBOX_SETTLE_MAX_FRAMES for (ui_screen, dialogue)
                 # to change before counting a dry press.
                 _, st = self.driver.tap_button("A", max_frames=45)
@@ -476,6 +501,10 @@ class EngineV10:
                         pass
                     return TickResult(self.step_count, "running", "waiting out unresponsive screen",
                                       skill="overworld_screen")
+                # Emit stalled once, reset _stall_alerts, and arm a bounded A-advance
+                # probe on the next tick so the choice path never latches stalled.
+                self._stall_alerts = 0
+                self._choice_probe_a = True
                 return TickResult(self.step_count, "stalled",
                                   f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
 
@@ -650,6 +679,7 @@ class EngineV10:
             or (self._prev_state_fp is not None and state_fp != self._prev_state_fp)
         ):
             self._stall_alerts = 0
+            self._choice_probe_a = False
             self._overworld_no_change_presses = 0
             self._battle_text_no_change_presses = 0
             self._battle_escape_count = 0

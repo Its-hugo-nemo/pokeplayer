@@ -354,3 +354,119 @@ def test_battle_escape_count_resets_when_screen_or_state_fp_changes():
     # Next tick observes b_move (different screen/state_fp), which must reset _battle_escape_count.
     eng.tick()
     assert eng._battle_escape_count == 0
+
+
+def test_rhetorical_question_in_npc_speech_is_not_choice_and_advances_with_a():
+    """Rhetorical '?' in Route3 trainer speech is not a choice prompt and advances with A."""
+    speech = make_state(
+        map_name="Route3", x=25, y=5,
+        ui_screen="OVERWORLD",
+        dialogue="Are you a TRAINER? Let's get with it right away!",
+    )
+    speech.field_locked = True
+    battle_start = make_battle_state(ui_screen="BATTLE_TEXT")
+    battle_start.dialogue = "LASS JANICE would like to battle!"
+
+    assert EngineV10._dialogue_is_choice(speech.dialogue) is False
+
+    tap_count = 0
+
+    class _SpeechDriver(ScriptedDriver):
+        def tap_button(self, button: str, predicate=None, max_frames: int = 90, **_k):
+            nonlocal tap_count
+            tap_count += 1
+            if tap_count >= 2:
+                self._states = [battle_start]
+                self._idx = 0
+            return super().tap_button(button, predicate=predicate, max_frames=max_frames, **_k)
+
+    driver = _SpeechDriver([speech])
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
+
+    r1 = eng.tick()
+    r2 = eng.tick()
+    assert r1.status == "running"
+    assert r2.status == "done"
+    assert driver.taps == ["A", "A"]
+    assert "B" not in driver.taps
+
+
+def test_dialogue_is_choice_classifier_boundaries():
+    """_dialogue_is_choice rejects bare '?' and rhetorical words, accepts genuine menus/prompts."""
+    assert EngineV10._dialogue_is_choice("Are you a TRAINER? Let's get with it right away!") is False
+    assert EngineV10._dialogue_is_choice("Are you a TRAINER?") is False
+    assert EngineV10._dialogue_is_choice("What will MANKEY do?") is False
+    assert EngineV10._dialogue_is_choice("No! Don't go in the tall grass!") is False
+    assert EngineV10._dialogue_is_choice("Would you like to save the game? YES / NO") is True
+    assert EngineV10._dialogue_is_choice("Do you want to give a nickname to MANKEY?") is True
+    assert EngineV10._dialogue_is_choice("Forget a move to learn KARATE CHOP?") is True
+    assert EngineV10._dialogue_is_choice("LASS is about to use PIDGEY. Will you switch POKeMON?") is True
+
+
+def test_choice_path_stall_rearms_and_attempts_a_probe():
+    """Repeated choice-path stall emits stalled once, resets _stall_alerts, and probes A on next tick."""
+    choice = make_state(ui_screen="DIALOGUE", dialogue="Would you like to save the game? YES / NO")
+    choice.field_locked = True
+    driver = ScriptedDriver([choice])
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
+
+    # max_same_action=2:
+    # tick 0..1: choice normal A presses; tick 2: stall_alert=1 (B); tick 3: stall_alert=2 (wait);
+    # tick 4: stall_alert=3 -> stalled once & reset; tick 5: bounded A-probe; tick 6: re-armed B.
+    results = [eng.tick() for _ in range(7)]
+    stalled_indices = [i for i, r in enumerate(results) if r.status == "stalled"]
+    assert stalled_indices == [4], f"Expected single stalled tick at index 4, got {[r.status for r in results]}"
+    assert eng._stall_alerts == 1  # re-armed on tick 6
+    assert results[5].status == "running" and results[5].stalled is False
+    assert driver.taps == ["A", "A", "B", "A", "B"]
+
+
+def test_battle_use_item_failure_blocks_heal_and_falls_back_to_move(monkeypatch):
+    """When battle_use_item fails (e.g. Failed to open battle bag), BattleSkill blocks healing and uses a move."""
+    from src.battle_advisor import FairPlayBattleAdvisor
+    from src.v10.skills import BattleSkill, SkillContext
+
+    monkeypatch.setattr(
+        FairPlayBattleAdvisor,
+        "build_advisory",
+        lambda self, st: {
+            "active_moves": [{"slot": 1, "name": "Karate Chop", "pp": "25/25", "dmg_pct_band": "40-50%", "eff": "1x", "category": "physical"}]
+        },
+    )
+
+    st = make_battle_state(
+        species_id=56,  # Mankey
+        hp=10, max_hp=48,  # ~21% HP -> policy tries battle_use_item first
+        bag_items=[(13, "Potion", 2)],
+        battle_type="TRAINER",
+    )
+    driver = ScriptedDriver([st])
+    bf = _FakeBattleFSM(driver)
+    bf.ensure_action_menu = lambda: MenuResult(True, "OK", "action menu", st)
+
+    class _FailBagFSM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def use_item(self, pocket: str, item_id: int, target_slot: int = 1) -> MenuResult:
+            self.calls += 1
+            raise RuntimeError("Failed to open battle bag")
+
+    bag_fsm = _FailBagFSM()
+    ctx = SkillContext(driver=driver, world=WORLD, rom_ref=object(), guard=None)
+    ctx.state = st
+    ctx._fsms["battle"] = bf
+    ctx._fsms["bag"] = bag_fsm
+
+    skill = BattleSkill()
+    o1 = skill.step(ctx)
+    assert o1.action_key.startswith("battle:battle_use_item:")
+    assert o1.progress is False
+    assert skill.heal_fail == 1
+    assert bag_fsm.calls == 1
+
+    o2 = skill.step(ctx)
+    assert o2.action_key.startswith("battle:battle_move:")
+    assert o2.progress is True
+    assert bf.actions and bf.actions[0].startswith("move:")
+    assert bag_fsm.calls == 1

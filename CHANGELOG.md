@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- **V10 conservative choice-prompt classifier & unlatched choice stall (`src/v10/runner.py`, `src/v10/skills.py`)**:
+  - Replaced `EngineV10._dialogue_is_choice` regex (`\?|yes|no\b`) so a bare `?` in NPC narration no longer triggers the `B`-cancel choice path; requires explicit choice/menu tokens AND either trailing `?` or a menu-pair prompt (keeping `"what will ... do?"` excluded).
+  - Unlatched the choice-path stall escalation in `EngineV10._advance_overworld_screen`: emits `status="stalled"` once at `_stall_alerts >= 3`, resets `_stall_alerts = 0`, and arms a bounded `A`-advance probe on the next tick.
+  - Updated `BattleSkill.step` (`src/v10/skills.py`) to increment `heal_fail` whenever `battle_use_item` returns `ok=False`, preventing repeated failed bag-open attempts.
 - **V10 text-box A-advance unlatched for overworld speech and `BATTLE_TEXT` (`src/v10/runner.py`)**:
   - Removed `LoopGuard` gating and top-of-function `stalled` latch on `BATTLE_TEXT` (`battle_continue`) and locked non-choice overworld dialogue; `A` is always attempted, followed by a 75-frame post-tap `_settle_dialogue_change` check (immediate return if text already changed).
   - Added `EngineV10._record_textbox_dry_press` with `MAX_TEXTBOX_DRY_A = 8`: dry presses count only after the 75-frame settle fails to change `(ui_screen, dialogue)`, emit `stalled` once at 8, and reset the counter (re-arm) so subsequent ticks keep trying `A`.
