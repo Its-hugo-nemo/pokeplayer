@@ -450,6 +450,23 @@ class ModelMemory:
                     f"a progress change lifts this gate)")
         return None
 
+    def lift_macro_gate(self, task_key: str, step: int) -> bool:
+        """Expire a pending macro cooldown so the runner can test one blocked order.
+
+        Used by the runner's idle recovery: when every candidate is macro-gated the
+        engine has nothing left to try and idles forever, so it lifts the cooldown
+        of one blocked candidate per idle pass.  The row keeps its no_progress count,
+        so one more failed attempt re-arms the cooldown (record_attempt).
+        """
+        row = self.macro.get(str(task_key or ""))
+        if not row:
+            return False
+        if (int(row.get("no_progress", 0)) >= MACRO_MAX_NO_PROGRESS
+                and int(step) < int(row.get("retry_after_step", 0) or 0)):
+            row["retry_after_step"] = int(step)
+            return True
+        return False
+
     def rebase_step_clock(self, step: int) -> int:
         """Re-base macro rows persisted by an earlier run whose step clock restarted.
 

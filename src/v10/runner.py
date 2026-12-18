@@ -135,6 +135,14 @@ class EngineV10:
         self._textbox_stall_rounds = 0
         self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
+        # Idle recovery: when retry cooldown + macro gate block every candidate the
+        # engine used to idle "no runnable task" forever (MtMoon_B2F 0 Poke Balls
+        # dead end, 19:21 local).  Each idle pass lifts the gates on ONE blocked
+        # candidate, rotating through them, so the bot always has something to try.
+        self._recovery_cursor = 0
+        self._recovery_left = self.RECOVERY_BUDGET
+        self._recovery_pick = False
+        self._last_raw_candidates: List[Task] = []
 
         # Commander: the local model is the ONLY chooser of the next order.
         # `memory` holds the validated plan layer + code-owned macro tracker; the
@@ -810,6 +818,9 @@ class EngineV10:
     # window (~a handful of attempts), never at 4.
     WATCHDOG_MIN_REPEATS = 12
     MAX_TEXTBOX_STALL_ROUNDS = 3
+    # How many blocked candidates an idle engine may retry before it accepts the
+    # idle tick (budget refills on any state/screen/ledger change or normal pick).
+    RECOVERY_BUDGET = 4
 
     def tick(self) -> TickResult:
         """Public tick: run one engine step under the global stuck watchdog."""
@@ -876,6 +887,7 @@ class EngineV10:
 
     def _tick_once(self) -> TickResult:
         self.step_count += 1
+        self._recovery_pick = False
         self.guard.begin_step()
         state, ledger = self._observe()
         self.ledger = ledger
@@ -896,6 +908,7 @@ class EngineV10:
             self._battle_text_no_change_presses = 0
             self._battle_escape_count = 0
             self._textbox_stall_rounds = 0
+            self._recovery_left = self.RECOVERY_BUDGET
         self._prev_ledger_fp = fp_durable
         self._prev_screen_sig = screen_sig
         self._prev_state_fp = state_fp
@@ -1004,6 +1017,11 @@ class EngineV10:
                         f"(needs {pf.get('required_state') or 'unknown prerequisite'})",
                         "planner", action_key="planner:paused", progress=False,
                         extra_checkpoint=True)
+                # Nothing executable: gates (retry cooldown / macro progress) have
+                # frozen every candidate.  Lift one gate per pass instead of idling
+                # forever; bounded by RECOVERY_BUDGET per no-progress window.
+                chosen = self._idle_recovery_candidate(state, ledger, state_fp)
+            if chosen is None:
                 return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates waiting)",
                                        "planner", action_key="idle", progress=True, extra_checkpoint=True)
             self.active_task = chosen
@@ -1169,6 +1187,7 @@ class EngineV10:
             cands.extend(self.planner.candidate_tasks(state, ledger))
         except Exception:
             pass
+        self._last_raw_candidates = list(cands)
         for t in cands:
             if t.key in seen:
                 continue
@@ -1306,6 +1325,43 @@ class EngineV10:
         self.record_outcome({"event": "commander_decision", "order": chosen.key,
                              "why": str(getattr(prop, "why", "") or "")[:100],
                              "held": bool(held)})
+
+    def _idle_recovery_candidate(self, state: GameStateV2, ledger: ProgressLedger,
+                                 state_fp: str) -> Optional[Task]:
+        """Pick ONE blocked candidate to retry when nothing is executable.
+
+        Every candidate is either on a retry cooldown (guard) or macro-gated for
+        repeated no-progress attempts.  With no executable candidate the engine
+        idles forever and the watchdog only logs "aborted stuck order xN" (MtMoon_B2F
+        with 0 Poke Balls, 19:21 local: x84 aborts, 0 progress).  Nothing makes
+        progress while idle, so expire the gates of one blocked candidate per pass,
+        rotating through the list, and let the normal skill/loop guard bound the try.
+        """
+        try:
+            cands, blocked = self._build_decision_candidates(state, ledger, state_fp)
+        except Exception:
+            return None
+        pool = [t for t in (self._last_raw_candidates or [])
+                if t.key in blocked and str(blocked.get(t.key, "")).startswith("repeated")]
+        if not pool or self._recovery_left <= 0:
+            return None
+        self._recovery_left -= 1
+        self._recovery_pick = True
+        pick = pool[self._recovery_cursor % len(pool)]
+        self._recovery_cursor += 1
+        was = str(blocked.get(pick.key, ""))
+        try:
+            self.guard.clear_task_failure(pick.key)
+        except Exception:
+            pass
+        if self.memory is not None:
+            try:
+                self.memory.lift_macro_gate(pick.key, int(self.step_count))
+            except Exception:
+                pass
+        self.record_outcome({"event": "idle_recovery", "order": pick.key,
+                             "reason": was[:140]})
+        return pick
 
     def _commander_select(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> Dict[str, Any]:
         """Ask the local model for the next order; commit only a live candidate."""

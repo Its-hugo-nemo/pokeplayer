@@ -251,3 +251,46 @@ def test_step_battle_routes_the_caught_mon_naming_screen_to_the_naming_handler()
     res = eng._step_battle(bstate, led, "fp")
     assert calls == ["NAMING"]
     assert res.skill == "naming"
+
+
+def test_idle_recovery_retries_blocked_candidates_instead_of_idling():
+    """All candidates macro-gated => engine must lift one gate per idle pass, not idle forever."""
+    from src.v10.memory import ModelMemory, MACRO_MAX_NO_PROGRESS
+    from src.v10.planner import Task
+
+    state = make_state(map_name="MtMoon_B2F", x=14, y=8, party=[make_mon(hp=68)])
+    driver = FakeWorldDriver(WORLD, state)
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, memory=ModelMemory())
+    ledger = ProgressLedger.from_state(state, WORLD, extra={})
+
+    heal = Task("heal", (("map", "CeruleanCity_PokemonCenter_1F"),))
+    restock = Task("restock", (("map", "CeruleanCity_Mart"), ("purchases", ((4, 10),))))
+    eng.planner.candidate_tasks = lambda st, led: [heal, restock]  # type: ignore[assignment]
+
+    # Burn both candidates past the macro no-progress threshold (same progress signature).
+    for _ in range(MACRO_MAX_NO_PROGRESS):
+        eng.memory.record_attempt(heal.key, ledger, 100, outcome="failed", reason="blocked")
+        eng.memory.record_attempt(restock.key, ledger, 100, outcome="failed", reason="no static route")
+
+    cands, blocked = eng._build_decision_candidates(state, ledger, "fp")
+    assert cands == [] and heal.key in blocked and restock.key in blocked
+
+    first = eng._idle_recovery_candidate(state, ledger, "fp")
+    assert first is not None and first.key in (heal.key, restock.key)
+    assert eng.memory.macro_gate(first.key, ledger, eng.step_count) is None
+
+    second = eng._idle_recovery_candidate(state, ledger, "fp")
+    assert second is not None and second.key != first.key, "recovery must rotate through blocked candidates"
+    events = [o for o in eng.recent_outcomes if o.get("event") == "idle_recovery"]
+    assert len(events) == 2
+
+
+def test_idle_recovery_returns_none_when_no_blocked_candidates():
+    from src.v10.memory import ModelMemory
+
+    state = make_state(map_name="MtMoon_B2F", x=14, y=8, party=[make_mon(hp=68)])
+    driver = FakeWorldDriver(WORLD, state)
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, memory=ModelMemory())
+    ledger = ProgressLedger.from_state(state, WORLD, extra={})
+    eng.planner.candidate_tasks = lambda st, led: []  # type: ignore[assignment]
+    assert eng._idle_recovery_candidate(state, ledger, "fp") is None
