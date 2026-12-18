@@ -282,3 +282,17 @@ def test_digest_prunes_invalidated_lessons_before_showing_them():
     st.map_name = "ViridianCity"
     d2 = commander_digest(st, led, WORLD, mem, extra={"step": 47})
     assert d2["plan"]["lessons"] == []
+
+
+def test_rebase_step_clock_lifts_cooldown_from_a_previous_run():
+    led = _ledger()
+    mem = ModelMemory()
+    key = "catch(map=Route2,species_id=16)"
+    for step in (1990, 1992, 1994, 1996):
+        mem.record_attempt(key, led, step, outcome="repeated_action", reason="loop")
+    assert mem.macro_gate(key, led, 2000) is not None
+    # resumed run restarts the step clock below the persisted last_step
+    assert mem.rebase_step_clock(481) == 1
+    assert mem.macro[key]["retry_after_step"] <= 481
+    assert mem.macro[key]["no_progress"] == 4  # streak kept: re-gates after one more failure
+    assert mem.macro_gate(key, led, 482) is None

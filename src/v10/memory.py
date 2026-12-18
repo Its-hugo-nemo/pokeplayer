@@ -450,6 +450,28 @@ class ModelMemory:
                     f"a progress change lifts this gate)")
         return None
 
+    def rebase_step_clock(self, step: int) -> int:
+        """Re-base macro rows persisted by an earlier run whose step clock restarted.
+
+        A cooldown measured in the old run's steps (retry_after_step=2036) would
+        never lift when the new run starts counting at 0/481: with every
+        candidate macro-gated the engine idles "no runnable task" for minutes
+        (Route2 18:04 UTC right after resume).  Rows from the future clock lose
+        their pending cooldown; the no-progress streak is kept so the task
+        re-gates after one more attempt.
+        """
+        n = 0
+        now = int(step)
+        for row in self.macro.values():
+            try:
+                if int(row.get("last_step", 0) or 0) > now:
+                    row["last_step"] = now
+                    row["retry_after_step"] = min(int(row.get("retry_after_step", 0) or 0), now)
+                    n += 1
+            except (TypeError, ValueError):
+                continue
+        return n
+
     def macro_summary(self, max_rows: int = MACRO_MAX_ROWS) -> List[Dict[str, Any]]:
         rows = sorted(self.macro.items(), key=lambda kv: kv[1].get("last_step", 0), reverse=True)
         out: List[Dict[str, Any]] = []

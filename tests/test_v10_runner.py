@@ -224,3 +224,13 @@ def test_engine_heals_from_live_route3_stuck_state_without_blocking():
     assert not fails, fails
     counts = Counter(r.action_key for r in results if r.action_key)
     assert counts and max(counts.values()) <= 3
+
+
+def test_engine_restores_step_clock_from_ledger_persist(tmp_path):
+    import json
+    (tmp_path / "v10_ledger.json").write_text(json.dumps({"saved_step": 1906}))
+    state = make_state(map_name="Route3", x=10, y=9)
+    driver = FakeWorldDriver(WORLD, state)
+    driver.bus = None
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, state_dir=tmp_path)
+    assert eng.step_count == 1906

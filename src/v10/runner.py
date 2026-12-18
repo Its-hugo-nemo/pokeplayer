@@ -164,6 +164,19 @@ class EngineV10:
                     self._loaded_ledger_persist = json.loads(lp.read_text())
                 except Exception:
                     self._loaded_ledger_persist = None
+            # The step clock must continue across a restart: persisted macro
+            # cooldowns and lesson expiry are measured in steps, and a reset to 0
+            # gates every candidate for thousands of idle ticks (route2 idle at
+            # 18:04 UTC: "no runnable task" for minutes after resume).
+            if isinstance(self._loaded_ledger_persist, dict):
+                try:
+                    self.step_count = max(self.step_count, int(self._loaded_ledger_persist.get("saved_step", 0) or 0))
+                except (TypeError, ValueError):
+                    pass
+            try:
+                self.memory.rebase_step_clock(self.step_count)
+            except Exception:
+                pass
             self._restore_checkpoint_counters()
 
     def _restore_checkpoint_counters(self) -> None:
