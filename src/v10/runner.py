@@ -26,7 +26,8 @@ from .world import World
 _CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")
 SETTLE_READS = 3
 SETTLE_MAX_FRAMES = 20
-MAX_OVERWORLD_NO_CHANGE_A = 6
+TEXTBOX_SETTLE_MAX_FRAMES = 75
+MAX_TEXTBOX_DRY_A = 8
 
 
 def _screen_settle_sig(state: GameStateV2) -> Tuple[str, str]:
@@ -108,9 +109,11 @@ class EngineV10:
         self._prev_in_battle = False
         self._prev_ledger_fp: Any = None
         self._prev_screen_sig: Optional[Tuple[str, str]] = None
+        self._prev_state_fp: Optional[str] = None
         self._last_checkpoint_step = -10 ** 9
         self._stall_alerts = 0
         self._overworld_no_change_presses = 0
+        self._battle_text_no_change_presses = 0
         self._battle_escape_count = 0
         self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
@@ -324,13 +327,13 @@ class EngineV10:
         return ok, settled_state
 
     def _settle_dialogue_change(
-        self, st: GameStateV2, before: Tuple[str, str], max_frames: int = 20
+        self, st: GameStateV2, before: Tuple[str, str], max_frames: int = TEXTBOX_SETTLE_MAX_FRAMES
     ) -> Tuple[bool, GameStateV2]:
-        """Allow non-choice dialogue to finish printing after an A press.
+        """Allow text-box dialogue to finish printing after an A press.
 
-        Why: in Gen 3, pressing A on overworld narration can take several frames
-        before the text buffer or ui_screen updates; checking only the immediate
-        frame causes false LoopGuard stalls.
+        Why: in Gen 3, pressing A on overworld narration or BATTLE_TEXT can take
+        60-90 frames before the text buffer or ui_screen updates; checking only
+        the immediate frame causes false dry-press counts and LoopGuard stalls.
 
         RAM postcondition / observable: ``(ui_screen, dialogue) != before`` on
         the initial post-tap state or within ``max_frames`` of ``wait_until``.
@@ -343,6 +346,46 @@ class EngineV10:
             poll_every_frames=1,
         )
         return ok, st2
+
+    def _record_textbox_dry_press(
+        self,
+        counter_attr: str,
+        st: GameStateV2,
+        screen: str,
+        skill_name: str,
+        action_key: str,
+        *,
+        stalled_action_key: str,
+        stalled_detail_prefix: str,
+        running_detail_prefix: str,
+        task: Optional[str] = None,
+    ) -> TickResult:
+        """Increment a text-box dry-press counter and stall once (then re-arm) at MAX_TEXTBOX_DRY_A.
+
+        Why: a text box that ignores A for MAX_TEXTBOX_DRY_A consecutive long
+        settles should surface one ``stalled`` tick and immediately reset the
+        counter so the next tick can attempt A again instead of latching.
+
+        RAM postcondition / observable: counter increments when
+        ``(ui_screen, dialogue)`` is unchanged after ``TEXTBOX_SETTLE_MAX_FRAMES``,
+        resets to 0 at ``MAX_TEXTBOX_DRY_A``, and emits ``status="stalled"`` once.
+        """
+        count = getattr(self, counter_attr) + 1
+        if count >= MAX_TEXTBOX_DRY_A:
+            setattr(self, counter_attr, 0)
+            return self._tick_tail(
+                st, "stalled",
+                f"{stalled_detail_prefix} after {count} A presses ({screen})",
+                skill_name, action_key=stalled_action_key, progress=False,
+                extra_checkpoint=False, task=task,
+            )
+        setattr(self, counter_attr, count)
+        return self._tick_tail(
+            st, "running",
+            f"{running_detail_prefix} ({count}/{MAX_TEXTBOX_DRY_A})",
+            skill_name, action_key=action_key, progress=False,
+            extra_checkpoint=False, task=task,
+        )
 
     @staticmethod
     def _dialogue_is_choice(text: str) -> bool:
@@ -388,56 +431,12 @@ class EngineV10:
             before = (state.ui_screen, state.dialogue or "")
             key = f"overworld_screen:{state.ui_screen}:{(state.dialogue or '')[:40]}"
 
-            if not is_choice and self._overworld_no_change_presses >= MAX_OVERWORLD_NO_CHANGE_A:
-                return self._tick_tail(
-                    state, "stalled",
-                    f"non-choice dialogue unresponsive after {self._overworld_no_change_presses} A presses ({state.ui_screen})",
-                    "overworld_screen",
-                    action_key=f"stalled:{state.ui_screen}",
-                    progress=False,
-                    extra_checkpoint=False,
-                )
-
-            guard = self.guard.check_action(key, state_fp, "overworld_screen")
-            if not guard.allow:
-                self._stall_alerts += 1
-                if is_choice:
-                    # Escalate with a DIFFERENT input first (B cancels prompts), then wait
-                    # frames, then stop sending input entirely rather than looping.
-                    if self._stall_alerts == 1:
-                        _, s2 = self.driver.tap_button("B", max_frames=45)
-                        return self._tick_tail(s2, "running", "screen unchanged: B pressed once",
-                                               "overworld_screen", action_key=f"screen_b:{state.ui_screen}",
-                                               progress=True, extra_checkpoint=False)
-                    if self._stall_alerts == 2:
-                        try:
-                            self.driver.wait_until(lambda s: False, max_frames=30)
-                        except Exception:
-                            pass
-                        return TickResult(self.step_count, "running", "waiting out unresponsive screen",
-                                          skill="overworld_screen")
-                    return TickResult(self.step_count, "stalled",
-                                      f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
-                # Non-choice narration: never press B. Wait for text to settle first;
-                # if still unchanged, allow bounded A presses up to MAX_OVERWORLD_NO_CHANGE_A.
-                ok_wait, s_wait = self.driver.wait_until(
-                    lambda s: (s.ui_screen, s.dialogue or "") != before,
-                    max_frames=20,
-                    poll_every_frames=1,
-                )
-                if ok_wait:
-                    self._stall_alerts = 0
-                    self._overworld_no_change_presses = 0
-                    return self._tick_tail(
-                        s_wait, "done",
-                        f"advanced {state.ui_screen} -> {s_wait.ui_screen}",
-                        "overworld_screen",
-                        action_key=f"settle_wait:{state.ui_screen}",
-                        progress=True,
-                        extra_checkpoint=False,
-                    )
+            if not is_choice:
+                # Non-choice text box: never gated by LoopGuard and never presses B.
+                # Tap A, then wait up to TEXTBOX_SETTLE_MAX_FRAMES for (ui_screen, dialogue)
+                # to change before counting a dry press.
                 _, st = self.driver.tap_button("A", max_frames=45)
-                changed, st = self._settle_dialogue_change(st, before)
+                changed, st = self._settle_dialogue_change(st, before, max_frames=TEXTBOX_SETTLE_MAX_FRAMES)
                 if changed:
                     self._stall_alerts = 0
                     self._overworld_no_change_presses = 0
@@ -445,40 +444,47 @@ class EngineV10:
                         st, "done",
                         f"advanced {state.ui_screen} -> {st.ui_screen}",
                         "overworld_screen",
-                        action_key=f"{key}:retry:{self._overworld_no_change_presses}",
+                        action_key=key,
                         progress=True,
                         extra_checkpoint=False,
                     )
-                self._overworld_no_change_presses += 1
-                if self._overworld_no_change_presses >= MAX_OVERWORLD_NO_CHANGE_A:
-                    return self._tick_tail(
-                        st, "stalled",
-                        f"non-choice dialogue unresponsive after {self._overworld_no_change_presses} A presses ({state.ui_screen})",
-                        "overworld_screen",
-                        action_key=f"stalled:{state.ui_screen}",
-                        progress=False,
-                        extra_checkpoint=False,
-                    )
-                return self._tick_tail(
-                    st, "running",
-                    f"dialogue unchanged after A ({self._overworld_no_change_presses}/{MAX_OVERWORLD_NO_CHANGE_A})",
+                return self._record_textbox_dry_press(
+                    "_overworld_no_change_presses",
+                    st,
+                    state.ui_screen,
                     "overworld_screen",
-                    action_key=f"{key}:retry:{self._overworld_no_change_presses}",
-                    progress=False,
-                    extra_checkpoint=False,
+                    key,
+                    stalled_action_key=f"stalled:{state.ui_screen}",
+                    stalled_detail_prefix="non-choice dialogue unresponsive",
+                    running_detail_prefix="dialogue unchanged after A",
                 )
 
+            guard = self.guard.check_action(key, state_fp, "overworld_screen")
+            if not guard.allow:
+                self._stall_alerts += 1
+                # Escalate with a DIFFERENT input first (B cancels prompts), then wait
+                # frames, then stop sending input entirely rather than looping.
+                if self._stall_alerts == 1:
+                    _, s2 = self.driver.tap_button("B", max_frames=45)
+                    return self._tick_tail(s2, "running", "screen unchanged: B pressed once",
+                                           "overworld_screen", action_key=f"screen_b:{state.ui_screen}",
+                                           progress=True, extra_checkpoint=False)
+                if self._stall_alerts == 2:
+                    try:
+                        self.driver.wait_until(lambda s: False, max_frames=30)
+                    except Exception:
+                        pass
+                    return TickResult(self.step_count, "running", "waiting out unresponsive screen",
+                                      skill="overworld_screen")
+                return TickResult(self.step_count, "stalled",
+                                  f"unresponsive screen {state.ui_screen}: {guard.reason}", stalled=True)
+
             self._stall_alerts = 0
-            btn = "B" if is_choice and "yes" in (state.dialogue or "").lower() and "no" not in (state.dialogue or "").lower() else "A"
+            btn = "B" if "yes" in (state.dialogue or "").lower() and "no" not in (state.dialogue or "").lower() else "A"
             _, st = self.driver.tap_button(btn, max_frames=45)
-            if is_choice:
-                changed = (st.ui_screen, st.dialogue or "") != before
-            else:
-                changed, st = self._settle_dialogue_change(st, before)
+            changed = (st.ui_screen, st.dialogue or "") != before
             if changed:
                 self._overworld_no_change_presses = 0
-            elif btn == "A":
-                self._overworld_no_change_presses += 1
             return self._tick_tail(st, "done" if changed else "running",
                                    f"advanced {state.ui_screen} -> {st.ui_screen}", "overworld_screen",
                                    action_key=key, progress=changed, extra_checkpoint=False)
@@ -548,6 +554,7 @@ class EngineV10:
             self.guard.set_task(self.active_task.key if self.active_task else "battle")
         skill = self.active_battle
         before_fp = state_fp
+        before_screen_sig = (state.ui_screen, state.dialogue or "")
         pre_task = self.active_task.label if self.active_task else None
         out = skill.step(self.ctx)
         st = self.ctx.state or self.decoder.read_state()
@@ -555,8 +562,37 @@ class EngineV10:
             self.record_outcome({"event": "battle_end", "detail": out.detail, "turns": skill.turns})
             self.active_battle = None
             self._battle_escape_count = 0
+            self._battle_text_no_change_presses = 0
             return self._tick_tail(st, "done", out.detail, "battle", action_key=out.action_key,
                                    progress=True, extra_checkpoint=False, task=pre_task)
+        if state.ui_screen == "BATTLE_TEXT" and out.action_key == "battle:battle_continue:":
+            # BATTLE_TEXT A-advance is never treated as a repeated action by LoopGuard.
+            # Wait up to TEXTBOX_SETTLE_MAX_FRAMES after A for (ui_screen, dialogue)
+            # to change before counting a dry press.
+            changed, st = self._settle_dialogue_change(st, before_screen_sig, max_frames=TEXTBOX_SETTLE_MAX_FRAMES)
+            if not st.in_battle:
+                self.record_outcome({"event": "battle_end", "detail": out.detail, "turns": skill.turns})
+                self.active_battle = None
+                self._battle_escape_count = 0
+                self._battle_text_no_change_presses = 0
+                return self._tick_tail(st, "done", out.detail, "battle", action_key=out.action_key,
+                                       progress=True, extra_checkpoint=False, task=pre_task)
+            if changed:
+                self._battle_text_no_change_presses = 0
+                self._battle_escape_count = 0
+                return self._tick_tail(st, "running", out.detail, "battle", action_key=out.action_key,
+                                       progress=True, extra_checkpoint=False, task=pre_task)
+            return self._record_textbox_dry_press(
+                "_battle_text_no_change_presses",
+                st,
+                state.ui_screen,
+                "battle",
+                out.action_key,
+                stalled_action_key="battle:stalled",
+                stalled_detail_prefix="battle text unresponsive",
+                running_detail_prefix="battle text unchanged after A",
+                task=pre_task,
+            )
         decision = self.guard.check_action(out.action_key, before_fp, self.active_task.key if self.active_task else "battle")
         if not decision.allow:
             self._battle_escape_count += 1
@@ -607,15 +643,19 @@ class EngineV10:
         self.guard.observe_ledger(ledger)
         fp_durable = durable_fingerprint(ledger)
         screen_sig = (state.ui_screen, state.dialogue or "")
+        state_fp = self._state_fp(state, ledger)
         if (
             (self._prev_ledger_fp is not None and fp_durable != self._prev_ledger_fp)
             or (self._prev_screen_sig is not None and screen_sig != self._prev_screen_sig)
+            or (self._prev_state_fp is not None and state_fp != self._prev_state_fp)
         ):
             self._stall_alerts = 0
             self._overworld_no_change_presses = 0
+            self._battle_text_no_change_presses = 0
+            self._battle_escape_count = 0
         self._prev_ledger_fp = fp_durable
         self._prev_screen_sig = screen_sig
-        state_fp = self._state_fp(state, ledger)
+        self._prev_state_fp = state_fp
 
         if not state.in_game:
             self._prev_in_battle = False
@@ -683,6 +723,7 @@ class EngineV10:
             self.active_task = chosen
             self.active_skill = build_skill(chosen, state, self.world, ledger)
             self._battle_escape_count = 0
+            self._battle_text_no_change_presses = 0
             self.guard.set_task(chosen.key)
             self.guard.reset_for_new_task()
             self.record_outcome({"event": "task_start", "task": chosen.label})

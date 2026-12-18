@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- **V10 text-box A-advance unlatched for overworld speech and `BATTLE_TEXT` (`src/v10/runner.py`)**:
+  - Removed `LoopGuard` gating and top-of-function `stalled` latch on `BATTLE_TEXT` (`battle_continue`) and locked non-choice overworld dialogue; `A` is always attempted, followed by a 75-frame post-tap `_settle_dialogue_change` check (immediate return if text already changed).
+  - Added `EngineV10._record_textbox_dry_press` with `MAX_TEXTBOX_DRY_A = 8`: dry presses count only after the 75-frame settle fails to change `(ui_screen, dialogue)`, emit `stalled` once at 8, and reset the counter (re-arm) so subsequent ticks keep trying `A`.
+  - Reset `_battle_escape_count`, `_battle_text_no_change_presses`, `_overworld_no_change_presses`, and `_stall_alerts` whenever `durable_fingerprint(ledger)`, `(ui_screen, dialogue)`, or `_state_fp` changes.
 - **V10 screen-settle before battle and modal overworld dispatch (`src/v10/runner.py`)**:
   - Added `EngineV10._settle_screen` requiring `SETTLE_READS = 3` consecutive identical `(ui_screen, dialogue if BATTLE_TEXT else "")` signatures before dispatching battle or non-`OVERWORLD` modal screens; returns `TickResult(status="running", detail="settling screen...", action_key="settle:<screen>")` without pressing any button if unsettled within `SETTLE_MAX_FRAMES`.
   - Updated `EngineV10._unstick_battle` to wait up to 20 frames on `BATTLE_TEXT` before tapping `A`, keeping the 4-escape bound then `stalled`.

@@ -168,17 +168,16 @@ def test_stable_battle_text_changes_after_4_frames_not_flagged_by_loop_guard():
 
 
 def test_unstick_battle_waits_before_tapping_a_and_bounds_escapes():
-    """_unstick_battle waits ~20 frames on BATTLE_TEXT before tapping A and stalls after 4 escapes."""
-    stuck = make_battle_state(ui_screen="BATTLE_TEXT")
-    stuck.dialogue = "Stuck battle text"
+    """LoopGuard + _unstick_battle bounds escapes on stuck BATTLE_ACTION and stalls after 4 escapes."""
+    stuck = make_battle_state(ui_screen="BATTLE_ACTION")
     driver = ScriptedDriver([stuck])
     eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=1)
+    eng.ctx._fsms["battle"] = _FakeBattleFSM(driver)
 
     results = [eng.tick() for _ in range(7)]
-    # Tick 1: normal battle_continue. Ticks 2..5: 4 unstick escapes. Tick 6: stalled.
+    # Tick 1: normal battle_move. Ticks 2..5: 4 unstick escapes. Tick 6: stalled.
     assert any(r.action_key == "battle:unstick:1" for r in results)
     assert any(r.status == "stalled" and r.stalled for r in results)
-    assert driver.frames_advanced >= 20
 
 
 def test_locked_non_choice_dialogue_advances_after_frames_without_b():
@@ -201,7 +200,7 @@ def test_locked_non_choice_dialogue_advances_after_frames_without_b():
 
 
 def test_locked_non_choice_dialogue_permanent_non_advance_stalls_bounded():
-    """Test 3b: Permanent non-advance ends in status stalled after bounded attempts, no B, no infinite loop."""
+    """Test 3b: Permanent non-advance emits stalled once at bound (8) then re-arms, never pressing B."""
     stuck = make_state(ui_screen="DIALOGUE", dialogue="OAK: Welcome to the world of POKEMON!")
     stuck.field_locked = True
     driver = ScriptedDriver([stuck])
@@ -209,10 +208,11 @@ def test_locked_non_choice_dialogue_permanent_non_advance_stalls_bounded():
 
     results = [eng.tick() for _ in range(15)]
     stalled_ticks = [r for r in results if r.status == "stalled"]
-    assert stalled_ticks, f"Expected stalled status, got {[r.status for r in results]}"
-    assert stalled_ticks[0].stalled is True
+    assert len(stalled_ticks) == 1, f"Expected single stalled tick at bound=8, got {[r.status for r in results]}"
+    assert results[7].status == "stalled" and results[7].stalled is True
+    assert results[8].status == "running" and results[8].stalled is False
     assert "B" not in driver.taps, f"Non-choice narration must never press B, got {driver.taps}"
-    assert driver.taps.count("A") == 6
+    assert driver.taps.count("A") == 15
 
 
 def test_choice_prompt_still_takes_b_cancel_path():
@@ -248,3 +248,109 @@ def test_loop_guard_still_stops_repeating_action_on_stable_screen(monkeypatch):
     results = [eng.tick() for _ in range(120)]
     assert any("loop guard stopped task" in r.detail for r in results)
     assert results[-1].status in ("stalled", "idle")
+
+
+def test_overworld_speech_same_text_for_7_presses_then_starts_battle():
+    """Bug A: Locked non-choice OVERWORLD speech with identical dialogue for 6+ A presses advances into battle."""
+    speech = make_state(
+        map_name="Route3", x=17, y=5,
+        ui_screen="OVERWORLD",
+        dialogue="Hi! I like shorts! They're delightfully comfy and easy to wear!",
+    )
+    speech.field_locked = True
+    battle_start = make_battle_state(ui_screen="BATTLE_TEXT")
+    battle_start.dialogue = "YOUNGSTER BEN would like to battle!"
+
+    # Stay on `speech` for the first 6 A taps (and their 75-frame settles),
+    # then transition to `battle_start` on the 7th A tap.
+    tap_count = 0
+
+    class _SpeechDriver(ScriptedDriver):
+        def tap_button(self, button: str, predicate=None, max_frames: int = 90, **_k):
+            nonlocal tap_count
+            tap_count += 1
+            if tap_count >= 7:
+                self._states = [battle_start]
+                self._idx = 0
+            return super().tap_button(button, predicate=predicate, max_frames=max_frames, **_k)
+
+    driver = _SpeechDriver([speech])
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
+
+    results = [eng.tick() for _ in range(7)]
+    assert all(r.status != "stalled" for r in results), f"Must not latch stalled: {[r.status for r in results]}"
+    assert driver.taps == ["A"] * 7
+    assert "B" not in driver.taps
+    assert results[-1].status == "done"
+    assert "BATTLE_TEXT" in results[-1].detail
+    assert driver._current_state().in_battle is True
+
+
+def test_battle_text_identical_across_6_presses_then_changes_without_escape_latch():
+    """Bug B: BATTLE_TEXT with identical typewriter text across 5+ A presses advances without loop-escape latch."""
+    bt1 = make_battle_state(ui_screen="BATTLE_TEXT")
+    bt1.dialogue = "YOUNGSTER BEN would like to battle!"
+    bt2 = make_battle_state(ui_screen="BATTLE_TEXT")
+    bt2.dialogue = "Go! WARTORTLE!"
+
+    tap_count = 0
+
+    class _BattleTextDriver(ScriptedDriver):
+        def tap_button(self, button: str, predicate=None, max_frames: int = 90, **_k):
+            nonlocal tap_count
+            tap_count += 1
+            if tap_count >= 6:
+                self._states = [bt2]
+                self._idx = 0
+            return super().tap_button(button, predicate=predicate, max_frames=max_frames, **_k)
+
+    driver = _BattleTextDriver([bt1])
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
+    eng._battle_escape_count = 3  # Pre-seed to verify dialogue change resets it too.
+
+    results = [eng.tick() for _ in range(6)]
+    assert all(r.status != "stalled" for r in results), f"Must not stall on 6 A presses: {[r.status for r in results]}"
+    assert driver.taps == ["A"] * 6
+    assert not any(o.get("event") == "battle_loop_escape" for o in eng.recent_outcomes)
+    assert eng._battle_escape_count == 0
+    assert eng._battle_text_no_change_presses == 0
+
+
+def test_textbox_dry_press_bound_rearms_after_stalled_tick():
+    """After hitting MAX_TEXTBOX_DRY_A (8), the next tick still sends A (re-arm) on both overworld and BATTLE_TEXT."""
+    # 1. Battle BATTLE_TEXT re-arm
+    stuck_bt = make_battle_state(ui_screen="BATTLE_TEXT")
+    stuck_bt.dialogue = "Stuck battle text"
+    bt_driver = ScriptedDriver([stuck_bt])
+    bt_eng = EngineV10(bus=None, decoder=bt_driver.decoder, driver=bt_driver, world=WORLD, max_same_action=2)
+
+    bt_results = [bt_eng.tick() for _ in range(10)]
+    assert bt_results[7].status == "stalled" and bt_results[7].stalled is True
+    assert bt_results[8].status == "running" and bt_results[8].stalled is False
+    assert bt_driver.taps == ["A"] * 10
+
+    # 2. Overworld locked non-choice re-arm
+    stuck_ow = make_state(map_name="Route3", x=17, y=5, ui_screen="OVERWORLD", dialogue="Hi! I like shorts!")
+    stuck_ow.field_locked = True
+    ow_driver = ScriptedDriver([stuck_ow])
+    ow_eng = EngineV10(bus=None, decoder=ow_driver.decoder, driver=ow_driver, world=WORLD, max_same_action=2)
+
+    ow_results = [ow_eng.tick() for _ in range(10)]
+    assert ow_results[7].status == "stalled" and ow_results[7].stalled is True
+    assert ow_results[8].status == "running" and ow_results[8].stalled is False
+    assert ow_driver.taps == ["A"] * 10
+
+
+def test_battle_escape_count_resets_when_screen_or_state_fp_changes():
+    """_battle_escape_count resets when (ui_screen, dialogue) or state_fp changes, not only on battle end."""
+    b_act = make_battle_state(ui_screen="BATTLE_ACTION")
+    b_move = make_battle_state(ui_screen="BATTLE_MOVE")
+    driver = ScriptedDriver([b_act, b_move])
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
+    eng.ctx._fsms["battle"] = _FakeBattleFSM(driver)
+
+    eng.tick()
+    eng._battle_escape_count = 4
+    # Next tick observes b_move (different screen/state_fp), which must reset _battle_escape_count.
+    eng.tick()
+    assert eng._battle_escape_count == 0
