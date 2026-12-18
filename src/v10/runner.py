@@ -554,9 +554,18 @@ class EngineV10:
                     active_slot = int(state.battle.active_own_slots[0])
                     active = state.party[active_slot - 1] if 1 <= active_slot <= len(state.party) else None
                 else:
-                    active = None
-                if active is None or active.hp <= 0:
-                    cands = [p for p in state.party if p.hp > 0 and not getattr(p, "is_egg", False)]
+                    active_slot, active = 1, None
+                active_fainted = active is None or active.hp <= 0
+                if state.battle and getattr(state.battle, "own_battlers", None):
+                    try:
+                        active_fainted = active_fainted or int(state.battle.own_battlers[0].hp) <= 0
+                    except Exception:
+                        pass
+                if active_fainted:
+                    # A fainted active mon has hp 0 anyway; do not exclude the reported
+                    # active slot (it can be stale right after the game's party swap).
+                    cands = [p for p in state.party
+                             if p.hp > 0 and not getattr(p, "is_egg", False)]
                     if cands:
                         tgt = max(cands, key=lambda p: (p.level, p.hp, -p.slot))
                         bf.execute_switch(tgt.slot, expected_mon=tgt)
@@ -628,8 +637,16 @@ class EngineV10:
             self.record_outcome({"event": "battle_loop_escape", "task": pre_task,
                                  "reason": decision.reason, "n": self._battle_escape_count})
             if self._battle_escape_count > 4:
-                # Stop sending inputs on a battle screen that ignores every distinct action.
-                return self._tick_tail(st, "stalled", f"battle unresponsive after {self._battle_escape_count} escapes",
+                # Emit ``stalled`` once, then re-arm: drop the repeat count for this action
+                # and reset the escape counter so the next tick tries again instead of
+                # latching ``stalled`` forever on an unchanged state (never a permanent bound).
+                self.record_outcome({"event": "battle_stall_rearm", "task": pre_task,
+                                     "reason": decision.reason, "n": self._battle_escape_count})
+                self.guard.forget_action(out.action_key, before_fp,
+                                         self.active_task.key if self.active_task else "battle")
+                escapes = self._battle_escape_count
+                self._battle_escape_count = 0
+                return self._tick_tail(st, "stalled", f"battle unresponsive after {escapes} escapes",
                                        "battle", action_key="battle:stalled", progress=True,
                                        extra_checkpoint=False, task=pre_task)
             self._unstick_battle(st)

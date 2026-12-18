@@ -139,6 +139,15 @@ class LoopGuard:
             return GuardDecision(False, True, f"repeated action {action_key} on unchanged state (x{n})")
         return GuardDecision(True)
 
+    def forget_action(self, action_key: str, state_fp: str, task_key: str = "") -> None:
+        """Drop the repeat count for one action on one state (stall re-arm).
+
+        Used after an escalation emits ``stalled`` once: the next tick must be
+        able to try again instead of staying latched on a stale counter.
+        """
+        key = (task_key or self.active_task_key, str(action_key), str(state_fp))
+        self._action_seen.pop(key, None)
+
     # ----- task lifecycle --------------------------------------------------
     def set_task(self, task_key: str) -> None:
         if task_key != self.active_task_key:

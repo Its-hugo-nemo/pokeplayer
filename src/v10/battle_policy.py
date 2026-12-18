@@ -46,10 +46,29 @@ def _active_mon(state: GameStateV2):
     return state.party[0] if state.party else None
 
 
+def _active_fainted(state: GameStateV2) -> bool:
+    """True when the deployed mon has 0 HP.
+
+    Prefer the battler struct (gBattleMons[0]) HP: right after a faint the game
+    reorders gPlayerParty before gBattlerPartyIndexes is updated, so a party
+    lookup alone can point at a healthy bench mon and misread a forced-switch
+    menu as an optional one.
+    """
+    b = state.battle
+    if b is not None and getattr(b, "own_battlers", None):
+        try:
+            return int(b.own_battlers[0].hp) <= 0
+        except Exception:
+            pass
+    active = _active_mon(state)
+    return active is None or int(getattr(active, "hp", 0) or 0) <= 0
+
+
 def _bench_candidates(state: GameStateV2) -> List[Any]:
     active = _active_slot(state)
+    forced = _active_fainted(state)
     return [p for p in state.party
-            if p.hp > 0 and not getattr(p, "is_egg", False) and p.slot != active]
+            if p.hp > 0 and not getattr(p, "is_egg", False) and (forced or p.slot != active)]
 
 
 def _heal_item(state: GameStateV2) -> Optional[int]:
@@ -171,8 +190,8 @@ def choose_battle_action(
         return {"tool": "battle_continue"}, "advance battle text"
 
     active = _active_mon(state)
-    # Forced switch: active party mon is fainted.
-    forced = active is None or active.hp <= 0
+    # Forced switch: active party mon is fainted (battler struct is the truth).
+    forced = _active_fainted(state)
     if screen == "PARTY_MENU":
         if forced:
             tgt = _best_bench_switch(state, adv)

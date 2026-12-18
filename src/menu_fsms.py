@@ -924,7 +924,13 @@ class BattleInputFSM:
         if tgt.is_egg or tgt.hp <= 0:
             return MenuResult(False, "FAILED", f"Target slot {tgt.slot} ({tgt.species}) cannot battle.", st)
         active_slots = list(st.battle.active_own_slots) if st.battle else []
-        if tgt.slot in active_slots:
+        active_fainted = False
+        if st.battle is not None and getattr(st.battle, "own_battlers", None):
+            try:
+                active_fainted = int(st.battle.own_battlers[0].hp) <= 0
+            except Exception:
+                active_fainted = False
+        if tgt.slot in active_slots and not active_fainted:
             return MenuResult(False, "FAILED", f"Target slot {tgt.slot} ({tgt.species}) is already active.", st)
 
         # V15: before opening/navigating, close an already-open "Do what with this PKMN?"

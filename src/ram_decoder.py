@@ -358,6 +358,50 @@ def _decode_disable_struct(raw: bytes) -> Dict[str, int]:
     }
 
 
+def reconcile_active_party_slot(
+    party: List[Any],
+    reported_slot: int,
+    battler_species_id: int,
+    battler_hp: int,
+    battler_level: int = 0,
+) -> int:
+    """Relocate a gBattlerPartyIndexes slot to the party entry the battler really is.
+
+    FRLG reorders gPlayerParty (the fainted/active entry is swapped out) while
+    gBattlerPartyIndexes keeps the old index for some frames. Read against the
+    stale index, ``party[slot - 1]`` names the wrong mon: a fainted Rattata at
+    slot 1 was read as the healthy Wartortle at slot 3, the V10 policy believed
+    the active mon was alive, and every tick pressed B into a forced-switch
+    menu that ignores B until the loop guard emitted ``stalled`` forever.
+
+    gBattleMons[bi] still decodes the deployed mon's species/HP/level, so when
+    the indexed party entry is a different species, relocate by species and use
+    HP (then level) to disambiguate duplicates. Returns ``reported_slot`` when
+    no better match exists.
+    """
+    n = len(party)
+    if n == 0 or not (1 <= reported_slot <= n):
+        return reported_slot
+    if battler_species_id <= 0:
+        return reported_slot
+    cur = party[reported_slot - 1]
+    if int(getattr(cur, "species_id", 0) or 0) == battler_species_id:
+        return reported_slot
+    matches = [p for p in party if int(getattr(p, "species_id", 0) or 0) == battler_species_id]
+    if not matches:
+        return reported_slot
+    best_p = matches[0]
+    best_score = -1
+    for p in matches:
+        hp_ok = int(getattr(p, "hp", -1)) == int(battler_hp)
+        lvl_ok = battler_level <= 0 or int(getattr(p, "level", -1)) == int(battler_level)
+        score = (2 if hp_ok else 0) + (1 if lvl_ok else 0)
+        if score > best_score:
+            best_score = score
+            best_p = p
+    return int(getattr(best_p, "slot", 0) or (party.index(best_p) + 1))
+
+
 class FairPlayRAMDecoder:
     """Reads player-visible state from GBA RAM without peeking unseen maps or enemy benches."""
 
@@ -699,9 +743,12 @@ class FairPlayRAMDecoder:
                 # order is now derived by BattleInputFSM._battle_display_order from the true
                 # active slot.
                 raw_idx = b_party_idxs[bi]
-                pslot = (raw_idx + 1) if raw_idx < max(1, len(party)) else 1
-                active_own_slots.append(pslot)
+                raw_slot = (raw_idx + 1) if raw_idx < max(1, len(party)) else 1
                 bm = _decode_battle_mon_struct(b1[29][bi * 88:(bi + 1) * 88])
+                pslot = reconcile_active_party_slot(
+                    party, raw_slot, bm["species_id"], bm["hp"], bm["level"]
+                )
+                active_own_slots.append(pslot)
                 ds = _decode_disable_struct(b1[30][bi * 28:(bi + 1) * 28])
                 if bm["species_id"] > 0:
                     own_battlers.append(
