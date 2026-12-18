@@ -123,6 +123,84 @@ def main() -> int:
                     if frame_png:
                         emu.screenshot(str(frame_png))
                     prog = getattr(st, "progression", None)
+                    party_detail = []
+                    for p in (getattr(st, "party", []) or []):
+                        mv = list(getattr(p, "moves", []) or [])
+                        pdet = {
+                            "slot": int(getattr(p, "slot", 0) or 0),
+                            "species": str(getattr(p, "species", "?") or "?"),
+                            "species_id": int(getattr(p, "species_id", 0) or 0),
+                            "nickname": str(getattr(p, "nickname", "") or ""),
+                            "level": int(getattr(p, "level", 0) or 0),
+                            "hp": int(getattr(p, "hp", 0) or 0),
+                            "max_hp": int(getattr(p, "max_hp", 0) or 0),
+                            "hp_pct": int(getattr(p, "hp_pct", 0) or 0),
+                            "status": str(getattr(p, "status_code", "OK") or "OK"),
+                            "moves": mv,
+                            "exp_pct": int(round(100.0 * (getattr(p, "exp", 0) or 0) / (getattr(p, "exp_to_next", 0) or 1))),
+                        }
+                        party_detail.append(pdet)
+                    battle_info = {}
+                    try:
+                        b = getattr(st, "battle", None)
+                        if b is not None:
+                            enemies = []
+                            for e in (getattr(b, "visible_enemies", []) or []):
+                                enemies.append({
+                                    "species": str(getattr(e, "species", "") or getattr(e, "species_name", "") or "?"),
+                                    "level": int(getattr(e, "level", 0) or 0),
+                                    "hp_pct": int(getattr(e, "hp_pct", 0) or 0),
+                                })
+                            owns = []
+                            for ob in (getattr(b, "own_battlers", []) or []):
+                                owns.append({
+                                    "slot": int(getattr(ob, "slot", 0) or 0),
+                                    "species": str(getattr(ob, "species", "") or "?"),
+                                    "hp": int(getattr(ob, "hp", 0) or 0),
+                                    "max_hp": int(getattr(ob, "max_hp", 0) or 0),
+                                })
+                            battle_info = {"type": str(getattr(b, "battle_type", "") or ""),
+                                           "enemies": enemies, "own": owns}
+                    except Exception:
+                        battle_info = {}
+                    plan_mem = getattr(engine, "memory", None)
+                    plan_info = {}
+                    if plan_mem is not None:
+                        try:
+                            plan_info = {"goal_focus": getattr(plan_mem, "goal_focus", ""),
+                                         "team_plan": getattr(plan_mem, "team_plan", {}) or {},
+                                         "lessons": list(getattr(plan_mem, "lessons", []) or [])[-12:],
+                                         "plan_version": int(getattr(plan_mem, "plan_version", 0) or 0),
+                                         "updated_step": int(getattr(plan_mem, "updated_step", 0) or 0),
+                                         "macro": plan_mem.macro_summary() if hasattr(plan_mem, "macro_summary") else {}}
+                        except Exception:
+                            plan_info = {}
+                    goals_info = {}
+                    atlas_info = {"visited_maps": [], "total_maps": len(world.maps)}
+                    dex_info = {"owned": 0, "seen": 0, "obtainable": len(world.obtainable_species)}
+                    led = getattr(engine, "ledger", None)
+                    if led is not None:
+                        try:
+                            raw_goals = led.goals(world) or {}
+                            for gid, g in raw_goals.items():
+                                row = {"done": bool(g.get("done")), "progress": str(g.get("progress", ""))[:160]}
+                                if g.get("remaining"):
+                                    row["remaining"] = [str(x) for x in g["remaining"][:8]]
+                                goals_info[gid] = row
+                        except Exception:
+                            goals_info = {}
+                        try:
+                            atlas_info = {
+                                "visited_maps": sorted(str(m) for m in (led.visited_maps or [])),
+                                "total_maps": len(world.maps),
+                                "trainers_beaten": len(getattr(led, "defeated_trainers", set()) or set()),
+                                "major_trainers": len(world.major_trainers),
+                            }
+                            dex_info = {"owned": len(getattr(led, "owned_species", set()) or set()),
+                                        "seen": len(getattr(led, "seen_species", set()) or set()),
+                                        "obtainable": len(world.obtainable_species)}
+                        except Exception:
+                            pass
                     view = {
                         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                         "step": res.step, "status": res.status, "task": res.task or "",
@@ -137,6 +215,14 @@ def main() -> int:
                         "party": [{"species": getattr(p, "species", "?"), "level": int(getattr(p, "level", 0) or 0),
                                    "hp": int(getattr(p, "hp", 0) or 0), "max_hp": int(getattr(p, "max_hp", 0) or 0)}
                                   for p in (getattr(st, "party", []) or [])],
+                        "party_detail": party_detail,
+                        "dex": dex_info,
+                        "goals": goals_info,
+                        "plan": plan_info,
+                        "atlas": atlas_info,
+                        "battle": battle_info,
+                        "history": [dict(r) for r in list(getattr(engine, "recent_outcomes", []) or [])],
+                        "commander_history": [dict(r) for r in list(getattr(engine, "commander_history", []) or [])],
                         "commander": dict(getattr(engine, "commander_state", {}) or {}),
                         "recent": list(recent),
                     }

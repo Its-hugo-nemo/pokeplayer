@@ -121,7 +121,7 @@ class EngineV10:
         self.active_task: Optional[Task] = None
         self.active_skill: Any = None
         self.active_battle: Optional[BattleSkill] = None
-        self.recent_outcomes: Deque[Dict[str, Any]] = deque(maxlen=16)
+        self.recent_outcomes: Deque[Dict[str, Any]] = deque(maxlen=64)
         self._prev_in_battle = False
         self._prev_ledger_fp: Any = None
         self._prev_screen_sig: Optional[Tuple[str, str]] = None
@@ -147,6 +147,7 @@ class EngineV10:
         self._last_committed_key = ""
         self._commander_notes: List[str] = []  # patch errors fed back to the model
         self.commander_state: Dict[str, Any] = {}
+        self.commander_history: Deque[Dict[str, Any]] = deque(maxlen=48)
         self._cmd_lock = threading.Lock()
         self._cmd_digest: Optional[Dict[str, Any]] = None
         self._cmd_request_sig: Any = None
@@ -1133,6 +1134,12 @@ class EngineV10:
             "goal_focus": getattr(self.memory, "goal_focus", "") if self.memory is not None else "",
             "plan_version": int(getattr(self.memory, "plan_version", 0) or 0) if self.memory is not None else 0,
         }
+        try:
+            hist_row = dict(self.commander_state)
+            hist_row["ts"] = time.time()
+            self.commander_history.append(hist_row)
+        except Exception:
+            pass
         self.record_outcome({"event": "commander_decision", "order": chosen.key,
                              "why": str(getattr(prop, "why", "") or "")[:100],
                              "held": bool(held)})
@@ -1194,6 +1201,12 @@ class EngineV10:
             "goal_focus": getattr(self.memory, "goal_focus", "") if self.memory is not None else "",
             "plan_version": int(getattr(self.memory, "plan_version", 0) or 0) if self.memory is not None else 0,
         }
+        try:
+            hist_row = dict(self.commander_state)
+            hist_row["ts"] = time.time()
+            self.commander_history.append(hist_row)
+        except Exception:
+            pass
         return {"task": None, "wait": True, "error": error}
 
     def close(self) -> None:
