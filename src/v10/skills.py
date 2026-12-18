@@ -371,7 +371,8 @@ class NavigateSkill:
                             f"warped to {st2.map_name}", f"nav:warp:{cur_map}:{warp_xy}",
                             progress=True, state=st2, done=prog and self.target_xy is None)
 
-    def _trigger_warp(self, ctx: SkillContext, cur_map: str, warp_xy: Tuple[int, int]) -> SkillOutcome:
+    def _trigger_warp(self, ctx: SkillContext, cur_map: str, warp_xy: Tuple[int, int],
+                      _depth: int = 1) -> SkillOutcome:
         """Walk-triggered warp settle: wait out the fade, never fail mid-transition.
 
         FRLG warp fades take ~60-90 frames; the old 30-frame wait declared ``warpfail``
@@ -410,6 +411,16 @@ class NavigateSkill:
                 return SkillOutcome("running", f"warp transition on {cur_map} ({st3.ui_screen})",
                                     f"nav:warpsettle:{cur_map}:{warp_xy}", progress=True, state=st3)
             if (st3.x, st3.y) != before_xy:
+                # Moved off onto a neighbouring tile.  FRLG interiors list several
+                # warp tiles for one doorway (PlayersHouse_1F (5,8) is plain floor;
+                # (4,8) one step LEFT is the real exit).  If the tile we landed on
+                # is itself a warp, try to trigger it here instead of handing back
+                # to nav, which would just path back to the dead tile and ping-pong.
+                new_xy = (st3.x, st3.y)
+                m = ctx.world.map(cur_map) if ctx.world is not None else None
+                if _depth > 0 and m is not None and m.warp_at(new_xy[0], new_xy[1]) is not None:
+                    ctx.state = st3
+                    return self._trigger_warp(ctx, cur_map, new_xy, _depth=_depth - 1)
                 ctx.state = st3
                 return SkillOutcome("running", f"moved off warp tile to ({st3.x},{st3.y}); re-approaching",
                                     f"nav:warpmove:{cur_map}:{warp_xy}", progress=True, state=st3)

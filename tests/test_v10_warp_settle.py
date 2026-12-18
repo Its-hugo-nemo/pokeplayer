@@ -165,3 +165,47 @@ def test_trigger_warp_walks_stairs_on_the_staircase_direction():
     assert out.status != "failed", out.detail
     assert "warped to PalletTown_PlayersHouse_1F" in out.detail
     assert drv.taps == ["A", "DOWN"]
+
+
+def test_trigger_warp_steps_to_neighbouring_warp_tile_and_warpes():
+    """PlayersHouse_1F lists warps at both (5,8) and (4,8).
+
+    (5,8) is plain floor (all presses blocked / no transition); pressing LEFT lands
+    on (4,8), the real exit mat — the trigger must try the neighbouring warp tile
+    instead of returning to nav for a (5,8) ping-pong.
+    """
+    from copy import copy
+    from types import SimpleNamespace
+
+    arrive = make_state(map_name="PalletTown_PlayersHouse_1F", x=5, y=8)
+    dest = copy(arrive)
+    dest.map_name = "PalletTown"
+    dest.map_num = arrive.map_num + 1
+
+    class _HomeExitDriver:
+        def __init__(self):
+            self.st = arrive
+            self.taps = []
+            self.decoder = SimpleNamespace(read_state=lambda: self.st)
+
+        def wait_until(self, predicate, max_frames=90, poll_every_frames=1):
+            return bool(predicate(self.st)), self.st
+
+        def tap_button(self, btn, predicate=None, max_frames=90):
+            self.taps.append(btn)
+            if btn == "LEFT" and (self.st.x, self.st.y) == (5, 8):
+                self.st = copy(self.st)
+                self.st.x = 4
+            elif btn == "DOWN" and (self.st.x, self.st.y) == (4, 8):
+                self.st = dest
+            return (bool(predicate(self.st)) if predicate else True), self.st
+
+        def _advance_one_frame(self):
+            return None
+
+    drv = _HomeExitDriver()
+    ctx = SkillContext(driver=drv, world=WORLD)
+    ctx.state = arrive
+    out = NavigateSkill("PalletTown")._trigger_warp(ctx, "PalletTown_PlayersHouse_1F", (5, 8))
+    assert out.status != "failed", out.detail
+    assert "warped to PalletTown" in out.detail

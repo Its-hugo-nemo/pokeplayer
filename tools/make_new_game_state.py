@@ -96,16 +96,43 @@ def main() -> int:
                 actions += 1
                 continue
             if st.ui_screen == "OVERWORLD" and not st.field_locked and st.in_game and st.map_name and not st.map_name.startswith("MAP_"):
-                # Wait until the player sprite and map are stable for a few reads.
+                # The intro can still have a pending script/dialogue when the first
+                # OVERWORLD frame appears (the closing Oak line replays on the first
+                # steps and swallows inputs).  Settle it: clear any dialogue with A,
+                # then prove the player can take ONE clean step before saving.
+                clean_step = False
+                for _attempt in range(30):
+                    cur = decoder.read_state()
+                    if cur.ui_screen != "OVERWORLD" or cur.field_locked or (cur.dialogue or "").strip():
+                        driver.tap_button("A", max_frames=30)
+                        continue
+                    start_map, start_xy = cur.map_name, (cur.x, cur.y)
+                    driver.tap_button("DOWN", max_frames=30)
+                    cur2 = decoder.read_state()
+                    if cur2.ui_screen == "OVERWORLD" and not cur2.field_locked and (
+                        cur2.map_name != start_map or (cur2.x, cur2.y) != start_xy
+                    ):
+                        clean_step = True
+                        break
+                    # A script swallowed the press (or the tile was blocked): advance it.
+                    for _ in range(8):
+                        driver.tap_button("A", max_frames=24)
+                        c3 = decoder.read_state()
+                        if c3.ui_screen == "OVERWORLD" and not c3.field_locked and not (c3.dialogue or "").strip():
+                            break
+                # Let whatever just triggered finish, then require a quiet stretch.
                 ok, st2 = driver.wait_until(
-                    lambda s: s.ui_screen == "OVERWORLD" and not s.field_locked and s.map_name == st.map_name,
-                    max_frames=90, poll_every_frames=3,
+                    lambda s: s.ui_screen == "OVERWORLD" and not s.field_locked
+                    and not (s.dialogue or "").strip() and s.map_name == start_map,
+                    max_frames=300, poll_every_frames=3,
                 )
+                if not clean_step:
+                    print("[newgame] WARNING: could not verify a clean step before saving", flush=True)
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 saved = emu.save_state(str(args.out))
                 print(f"[newgame] SAVED {args.out} ok={saved} map={st2.map_name} "
                       f"pos=({getattr(st2,'x',0)},{getattr(st2,'y',0)}) "
-                      f"party={len(getattr(st2, 'party', []) or [])} "
+                      f"party={len(getattr(st2, 'party', []) or [])} clean_step={clean_step} "
                       f"after {actions} actions / {time.time()-t0:.1f}s", flush=True)
                 return 0 if saved else 1
             # Advance: A for most screens; alternate START if the screen has been
