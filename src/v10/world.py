@@ -258,6 +258,33 @@ class World:
         return f"#{species_id}"
 
     # ----- tile pathfinding ------------------------------------------------
+    def nearest_reachable_grass(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        max_candidates: int = 96,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
+        """Nearest tall-grass tile that has a walkable path from ``start``.
+
+        One-way ledges make the Manhattan-nearest grass tile unreachable on maps
+        like Route 4 (773 of 956 walkable tiles cannot reach its grass patch).
+        Picking the nearest tile by distance alone returned ``catch:nopath`` for
+        every attempt, which paused the catch task and stalled the runner.
+        """
+        m = self.maps.get(map_name)
+        if m is None:
+            return None, None
+        grass = m.grass_tiles()
+        if not grass:
+            return None, None
+        sx, sy = start
+        ordered = sorted(grass, key=lambda t: (abs(t[0] - sx) + abs(t[1] - sy), t[1], t[0]))
+        for t in ordered[:max_candidates]:
+            path = self.find_tile_path(map_name, start, t, avoid_warps=True)
+            if path is not None:
+                return t, path
+        return None, None
+
     def find_tile_path(
         self,
         map_name: str,

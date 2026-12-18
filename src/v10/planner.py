@@ -170,18 +170,31 @@ class Planner:
                 out.add(int(sid))
         return out
 
+    @staticmethod
+    def _catchable_encounter(loc: Dict[str, Any]) -> bool:
+        """True when the catch skill can actually trigger this encounter.
+
+        CatchSkill walks in tall grass only: ``land_mons`` slots are reachable
+        now; water (surf), fishing (rod) and rock-smash slots need skills this
+        stack does not implement yet. Planning them produced a ``catch:nopath``
+        loop (Route 4, Tentacool water_mons) that ran to the task-pause bound
+        without a single encounter.
+        """
+        return str(loc.get("slot", "")) == "land_mons"
+
     def catch_candidates(self, ledger: ProgressLedger, missing: Iterable[int]) -> List[Tuple[str, int, Dict[str, Any]]]:
         """(map, species_id, encounter) choices for missing species, nearest first.
 
         Locations are intersected with maps reachable from the current map
-        (see :meth:`reachable_maps`); unreachable species stay out until the
-        route graph (or a future HM/skill gate) reaches them.
+        (see :meth:`reachable_maps`) and limited to encounters the catch skill
+        can trigger (tall-grass land encounters); unreachable species stay out
+        until the route graph or a future HM/skill gate reaches them.
         """
         reach = self.reachable_maps(ledger)
         choices: List[Tuple[int, str, int, Dict[str, Any]]] = []
         for sid in sorted(missing):
             locs = [loc for loc in self.world.where_to_find(int(sid), ledger.map_name)
-                    if loc["map"] in reach]
+                    if loc["map"] in reach and self._catchable_encounter(loc)]
             if not locs:
                 for pre in self.pre_evolution_candidates(int(sid)):
                     if pre in ledger.owned_species:
@@ -189,7 +202,7 @@ class Planner:
                         choices.append((97, ledger.map_name or "", pre, {"evolve_for": int(sid)}))
                     else:
                         for loc in self.world.where_to_find(pre, ledger.map_name):
-                            if loc["map"] in reach:
+                            if loc["map"] in reach and self._catchable_encounter(loc):
                                 choices.append((50, loc["map"], pre, {**loc, "evolve_for": int(sid)}))
                 continue
             for loc in locs:

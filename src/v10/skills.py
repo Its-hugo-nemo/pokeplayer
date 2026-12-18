@@ -746,12 +746,12 @@ class TrainSkill:
         grass = m.grass_tiles()
         if not grass:
             return SkillOutcome("failed", f"{tmap} has no tall grass tiles", "train:nograss")
-        # Pick the nearest grass tile and walk a few tiles in grass.
+        # Pick the nearest grass tile that is actually walkable from here (one-way
+        # ledges make the Manhattan-nearest tile unreachable on some maps).
         start = (st.x, st.y)
-        target = min(grass, key=lambda t: abs(t[0] - start[0]) + abs(t[1] - start[1]))
-        path = ctx.world.find_tile_path(tmap, start, target, avoid_warps=True)
-        if path is None:
-            return SkillOutcome("failed", f"no path to grass tile {target}", "train:nopath")
+        target, path = ctx.world.nearest_reachable_grass(tmap, start)
+        if target is None or path is None:
+            return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "train:nopath")
         self._grass_ticks += 1
         if self._grass_ticks > 400:
             return SkillOutcome("failed", "no training progress", "train:budget")
@@ -827,10 +827,9 @@ class CatchSkill:
         if self._walk_ticks > 300:
             return SkillOutcome("failed", f"no target encounter on {tmap}", "catch:budget")
         start = (st.x, st.y)
-        target = min(grass, key=lambda t: abs(t[0] - start[0]) + abs(t[1] - start[1]))
-        path = ctx.world.find_tile_path(tmap, start, target, avoid_warps=True)
-        if path is None:
-            return SkillOutcome("failed", f"no path to grass {target}", "catch:nopath")
+        target, path = ctx.world.nearest_reachable_grass(tmap, start)
+        if target is None or path is None:
+            return SkillOutcome("failed", f"no reachable grass tile on {tmap} from {start}", "catch:nopath")
         status, _moved, _n, detail = _walk_tiles(ctx, path, limit=6)
         return SkillOutcome("running", f"searching: {detail}", f"catch:walk:{start[0]}:{start[1]}",
                             progress=status in ("ok", "map_changed"), state=ctx.state)
