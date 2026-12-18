@@ -52,7 +52,7 @@ def party_needs_healing(state: GameStateV2, ledger: Optional[ProgressLedger] = N
             continue
         if p.hp <= 0:
             return True
-        if p.hp_pct <= 35:
+        if p.hp_pct <= 20:
             return True
         if getattr(p, "status_code", "OK") != "OK":
             return True
