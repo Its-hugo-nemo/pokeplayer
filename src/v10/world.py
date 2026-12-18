@@ -137,6 +137,10 @@ class WorldMap:
     def encounter_species_ids(self) -> Set[int]:
         return {int(e["species_id"]) for e in self.encounters if e.get("species_id")}
 
+    def has_land_encounters(self) -> bool:
+        """True iff this map defines any ``land_mons`` wild encounter slots."""
+        return any(str(e.get("slot", "")) == "land_mons" for e in self.encounters)
+
 
 @dataclass(frozen=True)
 class RegionEdge:
@@ -409,53 +413,60 @@ class World:
         return visited
 
     def encounter_tiles(self, map_name: str) -> List[Tuple[int, int]]:
-        """Tiles where a walking encounter can trigger on this map.
+        """Walkable encounter surface for ``map_name`` (tall grass, or cave/indoor land floor).
 
-        Tall-grass tiles when the map has any.  Cave/floor maps (Mt Moon) carry
-        ``land_mons`` encounters with no tall grass at all: every walkable,
-        non-warp floor tile can roll an encounter, so return those instead of
-        letting Catch/Train fail with "has no tall grass".
+        Postcondition: returns tall-grass coordinates when the map has any;
+        otherwise, if the map defines ``land_mons`` encounters, returns all
+        passable floor tiles (``walkable`` and not a warp, ledge, or static
+        object tile); otherwise returns ``[]``.
         """
+        cache = getattr(self, "_encounter_tiles_cache", None)
+        if cache is None:
+            cache = {}
+            self._encounter_tiles_cache = cache
+        if map_name in cache:
+            return cache[map_name]
         m = self.maps.get(map_name)
-        if m is None or not m.encounters:
+        if m is None:
             return []
         grass = m.grass_tiles()
         if grass:
+            cache[map_name] = grass
             return grass
-        has_land = any(str(e.get("slot", "land_mons")) == "land_mons" for e in m.encounters)
-        if not has_land:
+        if not m.has_land_encounters():
+            cache[map_name] = []
             return []
-        warp_tiles = {(w.x, w.y) for w in m.warps}
-        return [(x, y) for y in range(m.height) for x in range(m.width)
-                if m.walkable(x, y) and (x, y) not in warp_tiles]
+        warps = {(w.x, w.y) for w in m.warps}
+        objs = {(o.x, o.y) for o in m.objects}
+        tiles = [
+            (x, y)
+            for y in range(m.height)
+            for x in range(m.width)
+            if m.walkable(x, y) and (x, y) not in warps and (x, y) not in objs
+        ]
+        cache[map_name] = tiles
+        return tiles
 
-    def nearest_reachable_tile(
+    def _nearest_reachable_in_set(
         self,
         map_name: str,
         start: Tuple[int, int],
         targets: Set[Tuple[int, int]],
+        *,
         avoid: Optional[Set[Tuple[int, int]]] = None,
     ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
-        """Nearest tile in ``targets`` reachable from ``start`` via directed BFS.
-
-        Postcondition: returns ``(target_xy, path)`` with minimum step cost
-        (1-tile walks and 2-tile ledge jumps both cost 1), or ``(None, None)``.
-        ``avoid`` tiles (live NPCs / static objects) are never entered or chosen.
-        """
+        """Directed BFS from ``start`` to the nearest tile in ``targets``."""
         m = self.maps.get(map_name)
         if m is None or not m.in_bounds(*start) or not targets:
             return None, None
-        blocked = set(avoid or ())
-        targets_ok = {t for t in targets if t not in blocked}
-        if not targets_ok:
-            return None, None
+        avoid_set = avoid or set()
         warp_tiles = {(w.x, w.y) for w in m.warps}
         visited: Set[Tuple[int, int]] = {start}
         parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
         q = deque([start])
         while q:
             cur = q.popleft()
-            if cur in targets_ok:
+            if cur in targets:
                 path: List[Tuple[int, int]] = []
                 node = cur
                 while node != start:
@@ -463,7 +474,7 @@ class World:
                     node = parent[node]
                 path.reverse()
                 return cur, path
-            for nxt in self._neighbors(m, cur, avoid=blocked, warp_tiles=warp_tiles):
+            for nxt in self._neighbors(m, cur, avoid=avoid_set, warp_tiles=warp_tiles):
                 if nxt not in visited:
                     visited.add(nxt)
                     parent[nxt] = cur
@@ -484,7 +495,29 @@ class World:
         m = self.maps.get(map_name)
         if m is None:
             return None, None
-        return self.nearest_reachable_tile(map_name, start, set(m.grass_tiles()))
+        return self._nearest_reachable_in_set(map_name, start, set(m.grass_tiles()))
+
+    def pick_encounter_targets(
+        self,
+        map_name: str,
+        start: Tuple[int, int],
+        *,
+        avoid: Optional[Set[Tuple[int, int]]] = None,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[List[Tuple[int, int]]]]:
+        """Nearest reachable encounter tile on ``map_name`` from ``start``.
+
+        Postcondition: uses tall grass if present, else passable ``land_mons``
+        cave/indoor floor tiles; respects directed reachability (ledges) and
+        tries ``avoid`` (visible NPCs) before falling back to static tiles.
+        """
+        targets = set(self.encounter_tiles(map_name))
+        if not targets:
+            return None, None
+        if avoid:
+            res = self._nearest_reachable_in_set(map_name, start, targets, avoid=avoid)
+            if res[0] is not None:
+                return res
+        return self._nearest_reachable_in_set(map_name, start, targets)
 
     def find_tile_path(
         self,
@@ -578,12 +611,25 @@ class World:
         return best[2], best[3]
 
     # ----- tile regions (directed reachability incl. one-way ledges) -------
+    def note_blocked(self, map_name: str, xy: Tuple[int, int]) -> None:
+        """Record a runtime-blocking tile and invalidate region/route caches.
+
+        Region ids are recomputed with blocked tiles treated as walls, so a
+        sealed corridor removes that warp edge from the region graph instead of
+        re-selecting a warp the bot can no longer reach on foot.
+        """
+        self.blocked_tiles.setdefault(str(map_name), set()).add((int(xy[0]), int(xy[1])))
+        self._region_cache.pop(str(map_name), None)
+        self._region_graph_cache = None
+        self._region_route_cache.clear()
+
     def regions(self, map_name: str) -> dict:
         """Connected tile regions of ``map_name`` under directed moves.
 
         Edges are 1-tile walks plus one-way 2-tile ledge jumps, so a ledge that
         cannot be climbed splits the map into separate regions (Route 4's west
         and east halves are different regions; the real path is through Mt Moon).
+        Runtime-blocked tiles (``blocked_tiles``) act as walls.
         Returns ``{"tile_region": {(x, y): rid}, "region_tiles": {rid: [(x, y), ...]}}``.
         """
         cached = self._region_cache.get(map_name)
@@ -592,6 +638,7 @@ class World:
         m = self.maps.get(map_name)
         if m is None:
             return {"tile_region": {}, "region_tiles": {}}
+        blocked = self.blocked_tiles.get(map_name, set())
         tile_region: Dict[Tuple[int, int], int] = {}
         region_tiles: Dict[int, List[Tuple[int, int]]] = {}
         rid = 0
@@ -600,14 +647,15 @@ class World:
                 break
             row = m.collision[y]
             for x in range(min(m.width, len(row))):
-                if (x, y) in tile_region or not m.walkable(x, y):
+                if ((x, y) in tile_region or not m.walkable(x, y)
+                        or (x, y) in blocked):
                     continue
                 q = deque([(x, y)])
                 tile_region[(x, y)] = rid
                 cells = [(x, y)]
                 while q:
                     cur = q.popleft()
-                    for nxt in self._neighbors(m, cur, avoid=set(), warp_tiles=set()):
+                    for nxt in self._neighbors(m, cur, avoid=blocked, warp_tiles=set()):
                         if nxt not in tile_region:
                             tile_region[nxt] = rid
                             cells.append(nxt)

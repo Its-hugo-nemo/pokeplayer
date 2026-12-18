@@ -743,6 +743,10 @@ class EngineV10:
         # 3. Stable overworld: task + skill step, single writer.
         if self.active_task is None or self.active_skill is None:
             blocked: Set[str] = set()
+            if self._pending_failure and self._pending_failure.get("paused"):
+                paused_key = str(self._pending_failure.get("task") or "")
+                if paused_key:
+                    blocked.add(paused_key)
             chosen: Optional[Task] = None
             # A typed failure from the previous task: insert its prerequisite
             # first (heal, restock, train). The failed task itself stays
@@ -762,20 +766,20 @@ class EngineV10:
                 self._pending_failure = None
             if chosen is None:
                 if self._pending_failure and self._pending_failure.get("paused"):
-                    failed = self._pending_failure
-                    # Emit the pause diagnostic once, then re-arm: the failed task
-                    # rows stay blocked until the guard cooldown expires or the
-                    # state/condition changes, after which the planner retries
-                    # candidates again.  Latching `paused` here stalled forever.
+                    pf = self._pending_failure
+                    # Emit stalled ONCE for this paused condition, then clear
+                    # _pending_failure so subsequent ticks wait out the guard
+                    # cooldown as idle (and re-arm when cooldown expires) instead
+                    # of emitting an identical stalled line indefinitely.
                     self._pending_failure = None
                     return self._tick_tail(
-                        state, "idle",
-                        f"task paused: {failed.get('reason')} "
-                        f"(needs {failed.get('required_state') or 'unknown prerequisite'}); re-arming",
-                        "planner", action_key="planner:paused", progress=True,
-                        extra_checkpoint=False)
+                        state, "stalled",
+                        f"task paused: {pf.get('reason')} "
+                        f"(needs {pf.get('required_state') or 'unknown prerequisite'})",
+                        "planner", action_key="planner:paused", progress=False,
+                        extra_checkpoint=True)
                 return self._tick_tail(state, "idle", "no runnable task (goals done or all candidates waiting)",
-                                       "planner", action_key="idle", progress=True, extra_checkpoint=False)
+                                       "planner", action_key="idle", progress=True, extra_checkpoint=True)
             self.active_task = chosen
             self.active_skill = build_skill(chosen, state, self.world, ledger)
             self._battle_escape_count = 0
@@ -790,14 +794,6 @@ class EngineV10:
         before_fp = state_fp
         out: SkillOutcome = skill.step(self.ctx)
         st = self.ctx.state or state
-
-        decision = self.guard.check_action(out.action_key, before_fp, task.key)
-        if not decision.allow:
-            self._drop_task(f"loop guard: {decision.reason}", fail=True,
-                            failure_reason="repeated_action", state_fp=state_fp)
-            return self._tick_tail(st, "running", f"loop guard stopped task: {decision.reason}", task.kind,
-                                   action_key=out.action_key, progress=False, extra_checkpoint=False,
-                                   task=task.label)
 
         if out.status == "done" or out.done:
             self.record_outcome({"event": "task_done", "task": task.label, "detail": out.detail})
@@ -825,7 +821,16 @@ class EngineV10:
                 st, "running" if guard_dec.allow else "stalled",
                 f"task {out.status}: {out.detail}" + ("" if guard_dec.allow else " (paused, retries exhausted)"),
                 task.kind, action_key=out.action_key, progress=False,
-                extra_checkpoint=False, task=task.label)
+                extra_checkpoint=True, task=task.label)
+
+        decision = self.guard.check_action(out.action_key, before_fp, task.key)
+        if not decision.allow:
+            self._drop_task(f"loop guard: {decision.reason}", fail=True,
+                            failure_reason="repeated_action", state_fp=state_fp)
+            self.guard.forget_action(out.action_key, before_fp, task.key)
+            return self._tick_tail(st, "running", f"loop guard stopped task: {decision.reason}", task.kind,
+                                   action_key=out.action_key, progress=False, extra_checkpoint=True,
+                                   task=task.label)
 
         if not out.progress:
             self.guard.note_step_without_progress()

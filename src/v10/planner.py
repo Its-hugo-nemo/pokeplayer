@@ -71,6 +71,7 @@ class Planner:
     def __init__(self, world: World, level_targets: Optional[Dict[Tuple[str, int], int]] = None) -> None:
         self.world = world
         self.level_targets = dict(DEFAULT_LEVEL_TARGETS if level_targets is None else level_targets)
+        self.last_skipped_candidates: List[Dict[str, Any]] = []
 
     # ----- helpers ---------------------------------------------------------
     def level_target(self, trainer: Dict[str, Any]) -> int:
@@ -174,36 +175,100 @@ class Planner:
     def _catchable_encounter(loc: Dict[str, Any]) -> bool:
         """True when the catch skill can actually trigger this encounter.
 
-        CatchSkill walks in tall grass only: ``land_mons`` slots are reachable
-        now; water (surf), fishing (rod) and rock-smash slots need skills this
-        stack does not implement yet. Planning them produced a ``catch:nopath``
-        loop (Route 4, Tentacool water_mons) that ran to the task-pause bound
-        without a single encounter.
+        CatchSkill walks tall grass or cave/indoor ``land_mons`` floor tiles:
+        ``land_mons`` slots are reachable now; water (surf), fishing (rod)
+        and rock-smash slots need skills this stack does not implement yet.
         """
         return str(loc.get("slot", "")) == "land_mons"
+
+    def _encounter_site_reachable(self, ledger: ProgressLedger, map_name: str) -> Tuple[bool, str]:
+        """True when ``map_name`` has at least one encounter tile reachable by the skill."""
+        cache = getattr(self, "_enc_site_cache", None)
+        if cache is not None and map_name in cache:
+            return cache[map_name]
+        result = self._encounter_site_reachable_uncached(ledger, map_name)
+        if cache is not None:
+            cache[map_name] = result
+        return result
+
+    def _encounter_site_reachable_uncached(self, ledger: ProgressLedger, map_name: str) -> Tuple[bool, str]:
+        enc_tiles = self.world.encounter_tiles(map_name)
+        if not enc_tiles:
+            return False, "no_encounter_site"
+        if ledger.map_name in self.world.maps and self.world.region_of(ledger.map_name, ledger.pos) is not None:
+            if map_name == ledger.map_name:
+                target, _ = self.world.pick_encounter_targets(map_name, ledger.pos)
+                if target is not None:
+                    return True, ""
+            seen_regions: Set[int] = set()
+            reps: List[Tuple[int, int]] = []
+            for xy in enc_tiles:
+                rid = self.world.region_of(map_name, xy)
+                if rid is not None and rid not in seen_regions:
+                    seen_regions.add(rid)
+                    reps.append(xy)
+            if not reps:
+                return False, "no_encounter_site"
+            for rep in reps:
+                if self.world.find_region_route(ledger.map_name, ledger.pos, map_name, rep) is not None:
+                    return True, ""
+            return False, "unreachable_encounter_site"
+        return True, ""
+
+    def _filter_catch_locs(
+        self,
+        ledger: ProgressLedger,
+        reach: Set[str],
+        species_id: int,
+        locs: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        usable: List[Dict[str, Any]] = []
+        for loc in locs:
+            m = loc["map"]
+            if m not in reach:
+                self.last_skipped_candidates.append({"map": m, "species_id": int(species_id), "reason": "unreachable_map"})
+                continue
+            if not self._catchable_encounter(loc):
+                self.last_skipped_candidates.append({
+                    "map": m, "species_id": int(species_id),
+                    "reason": f"non_land_slot:{loc.get('slot', '')}",
+                })
+                continue
+            ok, skip_reason = self._encounter_site_reachable(ledger, m)
+            if not ok:
+                self.last_skipped_candidates.append({"map": m, "species_id": int(species_id), "reason": skip_reason})
+                continue
+            usable.append(loc)
+        return usable
 
     def catch_candidates(self, ledger: ProgressLedger, missing: Iterable[int]) -> List[Tuple[str, int, Dict[str, Any]]]:
         """(map, species_id, encounter) choices for missing species, nearest first.
 
         Locations are intersected with maps reachable from the current map
-        (see :meth:`reachable_maps`) and limited to encounters the catch skill
-        can trigger (tall-grass land encounters); unreachable species stay out
-        until the route graph or a future HM/skill gate reaches them.
+        (see :meth:`reachable_maps`), limited to ``land_mons`` encounters, and
+        filtered to maps with at least one reachable encounter site (tall grass
+        or cave/indoor floor). Skipped locations are recorded in
+        ``last_skipped_candidates``.
         """
+        self.last_skipped_candidates = []
+        self._enc_site_cache = {}
         reach = self.reachable_maps(ledger)
         choices: List[Tuple[int, str, int, Dict[str, Any]]] = []
         for sid in sorted(missing):
-            locs = [loc for loc in self.world.where_to_find(int(sid), ledger.map_name)
-                    if loc["map"] in reach and self._catchable_encounter(loc)]
+            locs = self._filter_catch_locs(
+                ledger, reach, int(sid), self.world.where_to_find(int(sid), ledger.map_name)
+            )
             if not locs:
                 for pre in self.pre_evolution_candidates(int(sid)):
                     if pre in ledger.owned_species:
                         # Owned pre-evolution: train to evolve (handled as train/evolve task).
                         choices.append((97, ledger.map_name or "", pre, {"evolve_for": int(sid)}))
                     else:
-                        for loc in self.world.where_to_find(pre, ledger.map_name):
-                            if loc["map"] in reach and self._catchable_encounter(loc):
-                                choices.append((50, loc["map"], pre, {**loc, "evolve_for": int(sid)}))
+                        pre_locs = self._filter_catch_locs(
+                            ledger, reach, pre, self.world.where_to_find(pre, ledger.map_name)
+                        )
+                        for loc in pre_locs:
+                            choices.append((50, loc["map"], pre, {**loc, "evolve_for": int(sid)}))
                 continue
             for loc in locs:
                 route = self.world.find_map_route(ledger.map_name, loc["map"]) if ledger.map_name in self.world.maps else None
@@ -232,6 +297,10 @@ class Planner:
             # retry budget on the map (not the tile) so a stalled position cannot
             # reset it, skips the task there, and picks the next candidate or
             # emits the bounded paused diagnostic.
+            return None
+        if req == "encounter_site" or reason in ("no_encounter_site", "catch:nograss", "train:nograss"):
+            # Target map has no reachable encounter surface: skip candidate
+            # rather than freezing on an unknown prerequisite.
             return None
         if req in ("heal", "pp_zero", "party_fainted") or reason == "party_needs_healing":
             heal_map = self.world.heal_map_for(state.map_name or ledger.map_name) or ""

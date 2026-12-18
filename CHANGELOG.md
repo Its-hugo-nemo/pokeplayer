@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added / Fixed (P1i — Cave Encounter Surface & Unlatched Task Pause)
+- **Cave/indoor encounter surface (`src/v10/world.py`, `src/v10/skills.py`)**:
+  - Added `WorldMap.has_land_encounters`, `World.encounter_tiles(map_name)`, and `World.pick_encounter_targets(map_name, start, avoid=...)` (tall grass when present, otherwise passable `land_mons` floor tiles excluding warps, ledges, and static objects, respecting directed ledge reachability and visible NPC avoidance).
+  - Updated `CatchSkill` and `TrainSkill` to walk reachable encounter tiles via `pick_encounter_targets` and `_adjacent_encounter_step`, emitting typed `required_state="encounter_site"` only when no encounter surface exists.
+- **Planner encounter-site reachability (`src/v10/planner.py`)**:
+  - Filtered `Planner.catch_candidates` to maps with reachable encounter sites (including caves, excluding maps with no encounter surface or only unreachable grass) and recorded skip reasons in `Planner.last_skipped_candidates`.
+  - Mapped `encounter_site` / `nograss` failures to `None` in `Planner.prerequisite_task` so the runner skips the candidate instead of freezing.
+- **Unlatched task-pause & checkpoint safety (`src/v10/runner.py`)**:
+  - Excluded paused `_pending_failure["task"]` in `EngineV10.tick` so `Planner.next_task` selects the next candidate and clears `_pending_failure`.
+  - When no candidate exists, emits `stalled` once and clears `_pending_failure` so subsequent ticks wait out the guard cooldown as `idle` and re-arm afterward.
+  - Enabled `extra_checkpoint=True` on stable-overworld `stalled`, `idle`, `failed/blocked`, and loop-guard ticks, and ran `LoopGuard.check_action` only after `done`/`failed`/`blocked` checks (with `forget_action` on trip).
+- **Tests & Docs (`tests/test_v10_cave_catch.py`, `docs/phases/P1i-cave-catch.md`)**:
+  - Added 5 tests covering synthetic cave floors, real-pack `MtMoon_B2F`, unreachable-grass exclusion, paused-candidate fallback, and single-stall + re-arm + checkpoint persistence.
+
 ### Added / Fixed (P1e — One-Way Ledges)
 - **One-way ledge extraction & world model (`tools/v10_extract_world.py`, `data/v10_world.json`, `src/v10/world.py`)**:
   - Extracted per-map `ledges` rows (`'.'`, `'E'`, `'W'`, `'N'`, `'S'`) from metatile behaviors `0x38`–`0x3B` and bumped `data/v10_world.json` to `version: 2`.
