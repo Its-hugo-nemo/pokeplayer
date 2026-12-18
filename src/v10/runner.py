@@ -132,6 +132,7 @@ class EngineV10:
         self._overworld_no_change_presses = 0
         self._battle_text_no_change_presses = 0
         self._battle_escape_count = 0
+        self._textbox_stall_rounds = 0
         self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
 
@@ -442,6 +443,30 @@ class EngineV10:
         count = getattr(self, counter_attr) + 1
         if count >= MAX_TEXTBOX_DRY_A:
             setattr(self, counter_attr, 0)
+            rounds = self._textbox_stall_rounds + 1
+            if rounds >= self.MAX_TEXTBOX_STALL_ROUNDS:
+                # Bounded: a text box that ignores A must not re-arm forever.
+                # Three full rounds -> drop the task and press B once.
+                self._textbox_stall_rounds = 0
+                if self.active_task is not None:
+                    try:
+                        self._drop_task(
+                            f"textbox unresponsive after {rounds * count} A presses ({screen})",
+                            fail=True, failure_reason="watchdog_stuck",
+                            state_fp=self._state_fp(st, self.ledger) if self.ledger else "")
+                    except Exception:
+                        pass
+                try:
+                    _, st = self.driver.tap_button("B", max_frames=45)
+                except Exception:
+                    pass
+                return self._tick_tail(
+                    st, "stalled",
+                    f"{stalled_detail_prefix} after {rounds * count} A presses ({screen}); task dropped",
+                    skill_name, action_key=stalled_action_key, progress=False,
+                    extra_checkpoint=True, task=task,
+                )
+            self._textbox_stall_rounds = rounds
             return self._tick_tail(
                 st, "stalled",
                 f"{stalled_detail_prefix} after {count} A presses ({screen})",
@@ -543,6 +568,7 @@ class EngineV10:
                 if changed:
                     self._stall_alerts = 0
                     self._overworld_no_change_presses = 0
+                    self._textbox_stall_rounds = 0
                     return self._tick_tail(
                         st, "done",
                         f"advanced {state.ui_screen} -> {st.ui_screen}",
@@ -592,6 +618,7 @@ class EngineV10:
             changed = (st.ui_screen, st.dialogue or "") != before
             if changed:
                 self._overworld_no_change_presses = 0
+                self._textbox_stall_rounds = 0
             return self._tick_tail(st, "done" if changed else "running",
                                    f"advanced {state.ui_screen} -> {st.ui_screen}", "overworld_screen",
                                    action_key=key, progress=changed, extra_checkpoint=False)
@@ -704,6 +731,7 @@ class EngineV10:
                                        progress=True, extra_checkpoint=False, task=pre_task)
             if changed:
                 self._battle_text_no_change_presses = 0
+                self._textbox_stall_rounds = 0
                 self._battle_escape_count = 0
                 return self._tick_tail(st, "running", out.detail, "battle", action_key=out.action_key,
                                        progress=True, extra_checkpoint=False, task=pre_task)
@@ -771,6 +799,7 @@ class EngineV10:
     # the watchdog must fire only past that: 12 identical signatures in the 32-tick
     # window (~a handful of attempts), never at 4.
     WATCHDOG_MIN_REPEATS = 12
+    MAX_TEXTBOX_STALL_ROUNDS = 3
 
     def tick(self) -> TickResult:
         """Public tick: run one engine step under the global stuck watchdog."""
@@ -779,6 +808,13 @@ class EngineV10:
             st = self.ctx.state or self.decoder.read_state()
             if st.in_battle:
                 return res  # battle loop escape/_unstick_battle owns battle screens
+            if res.skill == "overworld_screen" and st.ui_screen in ("OVERWORLD", "OTHER_MENU", "DIALOGUE"):
+                # Dialogue/text-box ticks are bounded by _record_textbox_dry_press
+                # (3 rounds of MAX_TEXTBOX_DRY_A, then drop task + B).  Keeping them
+                # out of the watchdog stops it aborting legitimate slow multi-page
+                # gym-leader speeches (Brock dialogue at step 4066 false positive).
+                self._recent_tick_sigs.clear()
+                return res
             task_key = self.active_task.key if self.active_task is not None else ""
             norm_detail = re.sub(r"\d+", "#", str(res.detail or ""))[:80]
             norm_key = re.sub(r"\d+", "#", str(res.action_key or ""))
@@ -849,6 +885,7 @@ class EngineV10:
             self._overworld_no_change_presses = 0
             self._battle_text_no_change_presses = 0
             self._battle_escape_count = 0
+            self._textbox_stall_rounds = 0
         self._prev_ledger_fp = fp_durable
         self._prev_screen_sig = screen_sig
         self._prev_state_fp = state_fp
@@ -962,6 +999,7 @@ class EngineV10:
             self.active_task = chosen
             self.active_skill = build_skill(chosen, state, self.world, ledger)
             self._battle_escape_count = 0
+            self._textbox_stall_rounds = 0
             self._battle_text_no_change_presses = 0
             self.guard.set_task(chosen.key)
             self.guard.reset_for_new_task()

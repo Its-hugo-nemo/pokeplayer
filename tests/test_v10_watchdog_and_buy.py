@@ -71,9 +71,9 @@ def test_shop_skill_refuses_unaffordable_purchase_before_opening_shop():
 
 def test_watchdog_aborts_a_frozen_screen_loop(tmp_path):
     st = make_state(map_name="Route3", x=10, y=9)
-    st.ui_screen = "OTHER_MENU"
+    st.ui_screen = "PC_STORAGE"
     st.field_locked = True
-    st.dialogue = "You don't have enough money."
+    st.dialogue = ""
     driver = FakeWorldDriver(WORLD, st)
     driver.bus = None
     eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, state_dir=tmp_path)
@@ -117,3 +117,15 @@ def test_frame_driver_paces_to_real_gba_speed_when_enabled():
     for _ in range(60):
         drv._advance_one_frame()
     assert time.perf_counter() - t0 < 0.3
+
+
+def test_textbox_unresponsive_after_three_rounds_presses_b():
+    from tests.test_v10_stalls import ScriptedDriver
+    st = make_state(ui_screen="DIALOGUE", dialogue="OAK: Welcome to the world of POKEMON!")
+    st.field_locked = True
+    driver = ScriptedDriver([st])
+    eng = EngineV10(bus=None, decoder=driver.decoder, driver=driver, world=WORLD, max_same_action=2)
+    eng._watchdog_cooldown_until = 10 ** 9  # this test covers the text-box round bound
+    results = [eng.tick() for _ in range(26)]
+    assert any("task dropped" in r.detail for r in results)
+    assert "B" in driver.taps
