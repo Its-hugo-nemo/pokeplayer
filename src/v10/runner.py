@@ -983,9 +983,9 @@ class EngineV10:
         # PCStorageFSM owns PC_STORAGE while a PC swap task is active; the
         # generic close-B handler must not slam the storage UI shut mid-swap.
         skip_modal_for_pc = (
-            state.ui_screen == "PC_STORAGE"
-            and self.active_skill is not None
+            self.active_skill is not None
             and getattr(self.active_skill, "name", "") == "pc"
+            and (state.ui_screen == "PC_STORAGE" or getattr(self.active_skill, "_withdrawn", False))
         )
         if (state.ui_screen != "OVERWORLD" or state.field_locked) and not skip_modal_for_shop and not skip_modal_for_pc:
             if state.ui_screen != "OVERWORLD":

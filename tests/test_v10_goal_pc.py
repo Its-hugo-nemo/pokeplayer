@@ -97,7 +97,18 @@ def test_pc_skill_deposits_weakest_then_withdraws_box_mon():
             return SimpleNamespace(ok=True, detail=f"withdrew box {box} slot {box_slot}", state=s)
 
     skill = PCSkill(1, 1, mon="Sandshrew", lvl=10)
-    ctx = SkillContext(driver=object(), world=WORLD, guard=None)
+    holder = {}
+
+    class FakeDriver:
+        def tap_button(self, button, max_frames=60):
+            calls.append(("tap", button))
+            s = copy.deepcopy(holder["ctx"].state)
+            s.ui_screen = "OVERWORLD"
+            s.field_locked = False
+            return True, s
+
+    ctx = SkillContext(driver=FakeDriver(), world=WORLD, guard=None)
+    holder["ctx"] = ctx
     ctx.state = st
     ctx.ledger = led
     ctx._fsms["pc"] = FakePC(st)
@@ -108,6 +119,8 @@ def test_pc_skill_deposits_weakest_then_withdraws_box_mon():
     assert len(ctx.state.party) == 5
     out2 = skill.step(ctx)
     assert out2.status == "done" and out2.done
-    assert calls == [("deposit", 1), ("withdraw", 1, 1)]
+    assert [c for c in calls if c[0] != "tap"] == [("deposit", 1), ("withdraw", 1, 1)]
+    assert any(c[0] == "tap" for c in calls)
+    assert ctx.state.ui_screen == "OVERWORLD"
     assert any(p.species == "Sandshrew" for p in ctx.state.party)
     assert not any(p.species == "Beedrill" for p in ctx.state.party)

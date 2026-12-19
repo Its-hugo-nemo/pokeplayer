@@ -1628,6 +1628,8 @@ class PCSkill:
         self._center: str = ""
         self._nav: Optional[NavigateSkill] = None
         self._deposited = False
+        self._withdrawn = False
+        self._close_tries = 0
 
     def _pick_center(self, ctx: SkillContext, st: GameStateV2) -> str:
         if st.map_name.endswith("_PokemonCenter_1F"):
@@ -1701,11 +1703,37 @@ class PCSkill:
         ctx.state = s3
         return SkillOutcome("running", "opening Bill's PC", "pc:open", progress=True, state=s3)
 
+    def _close_pc(self, ctx: SkillContext) -> Optional[SkillOutcome]:
+        """Press B until the PC menu/turn-off animation returns to the overworld."""
+        st = ctx.state
+        assert st is not None
+        for _ in range(4):
+            if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False):
+                break
+            _, s2 = ctx.driver.tap_button("B", max_frames=60)
+            ctx.state = s2
+            st = s2
+            self._close_tries += 1
+        if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False):
+            target = self._last_target
+            return SkillOutcome(
+                "done",
+                f"PC swap: deposited weakest party member and withdrew "
+                f"{getattr(target, 'species', self.mon)} L{getattr(target, 'level', self.lvl)} "
+                f"from Box {self.box} slot {self.box_slot}",
+                "pc:swap:ok", progress=True, done=True, state=st)
+        if self._close_tries >= 12:
+            return SkillOutcome("done", "PC swap finished; PC UI close pending",
+                                "pc:swap:ok", progress=True, done=True, state=st)
+        return SkillOutcome("running", "closing Bill's PC", "pc:close", progress=True, state=st)
+
     def step(self, ctx: SkillContext) -> SkillOutcome:
         st = ctx.state
         assert st is not None
         if not st.in_game or st.in_battle:
             return SkillOutcome("running", "waiting for overworld", "pc:wait")
+        if self._withdrawn:
+            return self._close_pc(ctx)
         if st.ui_screen != "PC_STORAGE":
             return self._open_pc(ctx, st)
         target = self._target_box_mon(st)
@@ -1730,10 +1758,9 @@ class PCSkill:
             if not res.ok:
                 return SkillOutcome("failed", f"PC withdraw box {self.box} slot {self.box_slot}: {res.detail}",
                                     "pc:withdraw:fail", state=res.state)
-            return SkillOutcome("done",
-                                f"PC swap: deposited weakest party member and withdrew {target.species} L{target.level} "
-                                f"from Box {self.box} slot {self.box_slot}",
-                                "pc:swap:ok", progress=True, done=True, state=res.state)
+            self._withdrawn = True
+            self._last_target = target
+            return self._close_pc(ctx)
         return SkillOutcome("running", "party full; preparing deposit", "pc:waitfull", state=st)
 
 
