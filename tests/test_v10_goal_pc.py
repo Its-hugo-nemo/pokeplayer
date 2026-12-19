@@ -124,3 +124,21 @@ def test_pc_skill_deposits_weakest_then_withdraws_box_mon():
     assert ctx.state.ui_screen == "OVERWORLD"
     assert any(p.species == "Sandshrew" for p in ctx.state.party)
     assert not any(p.species == "Beedrill" for p in ctx.state.party)
+
+
+def test_pc_stand_coordinate_is_the_pc_tile_not_the_town_map():
+    """(11,1) is MB_PC (0x83); (12,1)/(13,1) are MB_REGION_MAP (0x85) town-map tiles.
+
+    Standing at (12,2) and pressing A opens the Town Map, never the PC.
+    """
+    from src.v10.skills import PCSkill
+    # Every standard center uses LAYOUT_POKEMON_CENTER_1F (15x10).  Indigo Plateau's
+    # center has its own 25x18 layout and is excluded here.
+    centers = [n for n, m in WORLD.maps.items()
+               if n.endswith("_PokemonCenter_1F") and (m.width, m.height) == (15, 10)]
+    assert centers
+    for n in centers:
+        m = WORLD.maps[n]
+        assert PCSkill.PC_STAND == (11, 2) and PCSkill.PC_TILE == (11, 1)
+        assert m.walkable(*PCSkill.PC_STAND), n
+        assert not m.walkable(*PCSkill.PC_TILE), n

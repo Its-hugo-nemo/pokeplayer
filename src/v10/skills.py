@@ -1605,8 +1605,9 @@ class CatchSkill:
 class PCSkill:
     """Swap one boxed mon into the party through Bill's PC.
 
-    Bill's PC lives at (12,1) in every PokemonCenter_1F (metatile MB_PC); the
-    player stands at (12,2), faces UP and opens it.  Opening produces dialogue
+    Bill's PC is the MB_PC (0x83) metatile at (11,1) in every PokemonCenter_1F
+    (LAYOUT_POKEMON_CENTER_1F; (12,1)/(13,1) are MB_REGION_MAP town-map tiles);
+    the player stands at (11,2), faces UP and opens it.  Opening produces dialogue
     and the PC main menu (default selection = Pokemon Storage), which the
     runner's modal handler advances; PC_STORAGE is left to this skill by the
     runner's modal-skip rule.  The code deposits the lowest-level non-egg party
@@ -1615,8 +1616,8 @@ class PCSkill:
 
     name = "pc"
     max_steps_budget = 1200
-    PC_TILE = (12, 1)
-    PC_STAND = (12, 2)
+    PC_TILE = (11, 1)
+    PC_STAND = (11, 2)
 
     def __init__(self, box: int, box_slot: int, mon: str = "", lvl: int = 0,
                  party_slot: int = 0) -> None:
