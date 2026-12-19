@@ -633,6 +633,23 @@ class EngineV10:
         return TickResult(self.step_count, "running", "unhandled screen")
 
     # ----- battle ----------------------------------------------------------
+    def _even_trainee_slot(self, state: GameStateV2) -> int:
+        """Slot of the weakest healthy party member while an even-party train task runs."""
+        t = self.active_task
+        if t is None or t.kind != "train":
+            return 0
+        try:
+            if not int(t.param_dict.get("even", 0) or 0):
+                return 0
+        except Exception:
+            return 0
+        healthy = [p for p in state.party
+                   if not getattr(p, "is_egg", False) and int(p.hp) > 0]
+        if len(healthy) < 2:
+            return 0
+        weak = min(healthy, key=lambda p: (int(p.level), int(p.slot)))
+        return int(weak.slot)
+
     def _battle_intent(self) -> Tuple[str, Optional[int], bool]:
         t = self.active_task
         if t is not None and t.kind == "catch":
@@ -720,7 +737,7 @@ class EngineV10:
         if ledger.enemy_shiny:
             intent, allow_run = "catch", True
         if self.active_battle is None:
-            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=allow_run)
+            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=allow_run, trainee_slot=self._even_trainee_slot(state))
             self.guard.set_task(self.active_task.key if self.active_task else "battle")
         skill = self.active_battle
         before_fp = state_fp
@@ -787,7 +804,7 @@ class EngineV10:
                 st2 = self.decoder.read_state()
             except Exception:
                 st2 = st
-            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=True)
+            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=True, trainee_slot=self._even_trainee_slot(st2))
             return self._tick_tail(st2, "running", f"loop escape: {decision.reason}", "battle",
                                    action_key=f"battle:unstick:{self._battle_escape_count}", progress=True,
                                    extra_checkpoint=False, task=pre_task)

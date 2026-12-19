@@ -63,14 +63,31 @@ def test_even_train_done_when_spread_within_two():
     assert "even" in out.detail
 
 
-def test_even_train_swaps_weakest_healthy_member_into_lead():
+def test_even_train_keeps_party_order_and_picks_weakest_map():
+    # No overworld party-menu lead swap (that FSM is unreliable); the battle branch
+    # switches the weakest member in for EXP instead.
     st = make_state(map_name="CeruleanCity", party=_party())
     ctx = _ctx(st)
-    out = TrainSkill(1, even=True, spread=2).step(ctx)
+    skill = TrainSkill(1, even=True, spread=2)
+    out = skill.step(ctx)
     assert out.status == "running"
-    assert "lead swap" in out.detail
-    assert ctx._fsms["party"].calls == [6]
-    assert st.party[0].species == "Jigglypuff" and st.party[0].level == 3
+    assert ctx._fsms["party"].calls == []
+    assert st.party[0].species == "Wartortle"
+    assert skill._train_map is not None
+    assert TrainSkill._enc_max_level(WORLD.maps[skill._train_map]) <= 5
+
+
+def test_even_trainee_slot_is_weakest_healthy_member():
+    from src.v10.planner import Task as _Task
+    st = make_state(map_name="CeruleanCity", party=_party())
+    drv = FakeWorldDriver(WORLD, st)
+    eng = EngineV10(bus=None, decoder=drv.decoder, driver=drv, world=WORLD)
+    eng.active_task = _Task("train", (("even", 1), ("spread", 2)))
+    assert eng._even_trainee_slot(st) == 6          # Jigglypuff L3
+    st.party[5].hp = 0
+    assert eng._even_trainee_slot(st) == 5          # next weakest healthy
+    eng.active_task = _Task("train", (("level_target", 19), ("trainer", "MISTY")))
+    assert eng._even_trainee_slot(st) == 0
 
 
 def test_even_train_picks_level_appropriate_grass():

@@ -613,10 +613,12 @@ class BattleSkill:
     max_steps_budget = 400
 
     def __init__(self, intent: str = "fight", catch_species_id: Optional[int] = None,
-                 allow_run: bool = False) -> None:
+                 allow_run: bool = False, trainee_slot: int = 0) -> None:
         self.intent = intent
         self.catch_species_id = catch_species_id
         self.allow_run = allow_run
+        self.trainee_slot = int(trainee_slot or 0)
+        self._trainee_attempted = False
         self.switches = 0
         self.switch_rejects: Set[int] = set()
         self.heal_fail = 0
@@ -670,15 +672,34 @@ class BattleSkill:
             elif self.intent == "flee":
                 intent = "flee"
         enemy_shiny = bool(ledger.enemy_shiny) if ledger is not None else False
-        action, reason = choose_battle_action(
-            st, adv, intent=intent,
-            catch_species_id=self.catch_species_id,
-            switch_count=self.switches,
-            heal_item_blocked=self.heal_fail > 0,
-            allow_run=self.allow_run or intent in ("flee",),
-            enemy_shiny=enemy_shiny,
-            excluded_slots=self.switch_rejects,
-        )
+        trainee_action: Optional[Dict[str, Any]] = None
+        trainee_reason = ""
+        if (self.trainee_slot and wild and not self._trainee_attempted
+                and intent != "catch" and not enemy_shiny and enemy is not None
+                and screen == "BATTLE_ACTION"):
+            active = self._active_mon(st)
+            active_slot = int(getattr(active, "slot", 1) or 1)
+            if active_slot == self.trainee_slot:
+                self._trainee_attempted = True
+            elif int(getattr(enemy, "hp_pct", 100) or 100) <= 40:
+                trainee = next((p for p in st.party if int(p.slot) == self.trainee_slot), None)
+                if trainee is not None and int(trainee.hp) > 0:
+                    trainee_action = {"tool": "battle_switch", "slot": self.trainee_slot}
+                    trainee_reason = (f"even-train: switch in weakest {trainee.species} "
+                                      f"L{trainee.level} for EXP")
+        if trainee_action is not None:
+            action, reason = trainee_action, trainee_reason
+            self._trainee_attempted = True
+        else:
+            action, reason = choose_battle_action(
+                st, adv, intent=intent,
+                catch_species_id=self.catch_species_id,
+                switch_count=self.switches,
+                heal_item_blocked=self.heal_fail > 0,
+                allow_run=self.allow_run or intent in ("flee",),
+                enemy_shiny=enemy_shiny,
+                excluded_slots=self.switch_rejects,
+            )
         tool = action.get("tool", "")
         ok, detail = self._execute(ctx, st, action)
         new_state = ctx.state
@@ -1179,22 +1200,11 @@ class TrainSkill:
             if not healthy:
                 return SkillOutcome("blocked", "all party members fainted", "train:even:fainted",
                                     reason="party_fainted", required_state="heal")
-            weak = min(healthy, key=lambda p: (int(p.level), int(p.slot)))
-            trainee_level = int(weak.level)
-            lead = st.party[0] if st.party else None
-            if lead is None or int(getattr(lead, "pid", -1)) != int(getattr(weak, "pid", -2)):
-                # Put the weakest healthy member in front so wild battles give it the EXP.
-                try:
-                    res = ctx.fsm("party").swap_party_lead(int(weak.slot))
-                except Exception as exc:
-                    return SkillOutcome("failed", f"lead swap error: {type(exc).__name__}: {exc}",
-                                        "train:even:swap")
-                ctx.state = res.state
-                if getattr(res, "ok", False):
-                    return SkillOutcome("running", f"lead swap: {weak.species} L{weak.level} -> lead",
-                                        f"train:even:swap:{int(weak.slot)}", progress=True, state=res.state)
-                return SkillOutcome("running", f"lead swap not confirmed: {res.detail}",
-                                    f"train:even:swap:{int(weak.slot)}", state=res.state)
+            # The weakest healthy member is the trainee; the battle branch switches it
+            # into safe wild fights to earn EXP (BattleSkill trainee_slot). No lead
+            # swap: overworld party-menu swaps are unreliable and the strong lead can
+            # finish the battle if the trainee goes down.
+            trainee_level = int(min(int(p.level) for p in healthy))
         if not self.even and not self.evolve_for and levels and max(levels) >= self.level_target:
             return SkillOutcome("done", f"max party level {max(levels)} >= {self.level_target}", "train:level",
                                 progress=True, done=True)
