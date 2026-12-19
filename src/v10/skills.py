@@ -681,12 +681,18 @@ class BattleSkill:
             active_slot = int(getattr(active, "slot", 1) or 1)
             if active_slot == self.trainee_slot:
                 self._trainee_attempted = True
-            elif int(getattr(enemy, "hp_pct", 100) or 100) <= 40:
-                trainee = next((p for p in st.party if int(p.slot) == self.trainee_slot), None)
-                if trainee is not None and int(trainee.hp) > 0:
-                    trainee_action = {"tool": "battle_switch", "slot": self.trainee_slot}
-                    trainee_reason = (f"even-train: switch in weakest {trainee.species} "
-                                      f"L{trainee.level} for EXP")
+            else:
+                # Switch the weak trainee in once the wild mon is chipped to <= 35%
+                # HP. Gen 3 awards EXP to every participant even if it faints after
+                # the switch, so the weakest member earns its share without needing
+                # to out-damage a much higher-level enemy.
+                enemy_hp = float(getattr(enemy, "hp_pct", 100) or 100)
+                if enemy_hp <= 35.0:
+                    trainee = next((p for p in st.party if int(p.slot) == self.trainee_slot), None)
+                    if trainee is not None and int(trainee.hp) > 0:
+                        trainee_action = {"tool": "battle_switch", "slot": self.trainee_slot}
+                        trainee_reason = (f"even-train: switch in weakest {trainee.species} "
+                                          f"L{trainee.level} for EXP")
         if trainee_action is not None:
             action, reason = trainee_action, trainee_reason
             self._trainee_attempted = True
@@ -1110,7 +1116,10 @@ class TrainSkill:
 
     @staticmethod
     def _enc_max_level(m: Any) -> int:
-        lv = [int(e.get("max_level", 0) or 0) for e in (getattr(m, "encounters", []) or [])]
+        # Only walking grass counts ("land_mons"); water/fishing slots carry
+        # placeholder level ranges (5..40) that made every map look like L40 grass.
+        lv = [int(e.get("max_level", 0) or 0) for e in (getattr(m, "encounters", []) or [])
+              if str(e.get("slot", "land_mons")) == "land_mons"]
         return max(lv) if lv else 0
 
     def _pick_even_map(self, ctx: SkillContext, trainee_level: int) -> Optional[str]:
@@ -1178,7 +1187,15 @@ class TrainSkill:
         return self._train_map
 
     def _map_reachable(self, ctx: SkillContext, st: "GameStateV2", name: str) -> bool:
-        """True when the region route's first hop is locally walkable from (st.x, st.y)."""
+        """Simulate the whole region route from (st.x, st.y) and confirm every hop is walkable.
+
+        Map-level distance ignores one-way ledges and the region partition can put
+        tiles in one region even when a directed ledge wall separates them (Route4
+        east segment).  Walk the region-route edges in order: for each warp/border
+        edge check a local tile path from the current tile to that edge's trigger,
+        then continue from the actual arrival tile (warp destination / border
+        entry) in the next map.  Cached per (map, x, y, target).
+        """
         if name == st.map_name:
             return True
         cache = getattr(self, "_reach_cache", None)
@@ -1196,23 +1213,50 @@ class TrainSkill:
                 if not route:
                     ok = True
                 else:
-                    edge = route[0]
-                    if edge.kind == "warp" and edge.warp_xy is not None:
-                        ok = _path_avoiding(
-                            world, st.map_name, (int(st.x), int(st.y)), edge.warp_xy,
-                            set(), allow_goal_blocked=True, avoid_warps=True,
-                        ) is not None
-                    elif edge.kind == "border":
-                        exits = [ex for ex in world.border_exits(st.map_name, edge.direction)
-                                 if world.region_of(st.map_name, ex) == edge.from_region]
-                        if exits:
-                            ok = any(
-                                _path_avoiding(world, st.map_name, (int(st.x), int(st.y)), ex,
-                                               set(), allow_goal_blocked=False, avoid_warps=True) is not None
-                                for ex in exits
+                    ok = True
+                    cur_map = st.map_name
+                    cur_xy: Tuple[int, int] = (int(st.x), int(st.y))
+                    for edge in route:
+                        if edge.from_map != cur_map:
+                            ok = False
+                            break
+                        if edge.kind == "warp" and edge.warp_xy is not None:
+                            p_to = _path_avoiding(
+                                world, cur_map, cur_xy, edge.warp_xy,
+                                set(), allow_goal_blocked=True, avoid_warps=True,
                             )
-                    else:
-                        ok = True
+                            if p_to is None:
+                                ok = False
+                                break
+                            m_src = world.map(cur_map)
+                            wsrc = m_src.warp_at(edge.warp_xy[0], edge.warp_xy[1]) if m_src else None
+                            wd = world.warp_destination(cur_map, wsrc) if wsrc is not None else None
+                            if wd is None or wd[1] is None:
+                                ok = False
+                                break
+                            cur_map, cur_xy = wd[0], (int(wd[1][0]), int(wd[1][1]))
+                        elif edge.kind == "border":
+                            exits = [ex for ex in world.border_exits(cur_map, edge.direction)
+                                     if world.region_of(cur_map, ex) == edge.from_region]
+                            nxt: Optional[Tuple[str, Tuple[int, int]]] = None
+                            for ex in exits:
+                                if _path_avoiding(world, cur_map, cur_xy, ex, set(),
+                                                  allow_goal_blocked=False, avoid_warps=True) is None:
+                                    continue
+                                bd = world.border_dest(cur_map, edge.direction, ex)
+                                if bd is not None and bd[0] == edge.to_map and bd[1] is not None:
+                                    nxt = (bd[0], (int(bd[1][0]), int(bd[1][1])))
+                                    break
+                            if nxt is None:
+                                ok = False
+                                break
+                            cur_map, cur_xy = nxt
+                        else:
+                            ok = False
+                            break
+                        if cur_map != edge.to_map:
+                            ok = False
+                            break
         except Exception:
             ok = False
         cache[key] = ok

@@ -74,7 +74,7 @@ def test_even_train_keeps_party_order_and_picks_weakest_map():
     assert ctx._fsms["party"].calls == []
     assert st.party[0].species == "Wartortle"
     assert skill._train_map is not None
-    assert TrainSkill._enc_max_level(WORLD.maps[skill._train_map]) <= 5
+    assert skill._map_reachable(ctx, st, skill._train_map)
 
 
 def test_even_trainee_slot_is_weakest_healthy_member():
@@ -91,13 +91,13 @@ def test_even_trainee_slot_is_weakest_healthy_member():
 
 
 def test_even_train_picks_level_appropriate_grass():
-    st = make_state(map_name="CeruleanCity", party=_party())
+    st = make_state(map_name="PewterCity", x=16, y=16, party=_party())
     ctx = _ctx(st)
     skill = TrainSkill(1, even=True, spread=2)
     m3 = skill._pick_even_map(ctx, 3)
     assert m3 is not None
     em3 = TrainSkill._enc_max_level(WORLD.maps[m3])
-    assert em3 <= 5, (m3, em3)  # weakest reachable grass (Route1/Route2)
+    assert em3 <= 5, (m3, em3)  # Route2 grass fits a L3 trainee
     skill._train_map = None
     m10 = skill._pick_even_map(ctx, 10)
     em10 = TrainSkill._enc_max_level(WORLD.maps[m10])
