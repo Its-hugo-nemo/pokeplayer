@@ -81,10 +81,11 @@ def test_commander_patch_applied_and_rejected_patch_fed_back():
     assert not eng.commander_state["patch_errors"]
 
     # A rejected patch must not change the plan and must be visible next digest.
-    c2 = FakeCommander(lambda d: _keys(d)[0], patch={"goal_focus": "not_a_goal"})
+    bad_goal = "x" * 80  # over the 64-char limit -> rejected
+    c2 = FakeCommander(lambda d: _keys(d)[0], patch={"goal_focus": bad_goal})
     eng2, _ = _engine(c2)
     eng2.tick()
-    assert eng2.memory.goal_focus != "not_a_goal"
+    assert eng2.memory.goal_focus != bad_goal
     assert eng2.commander_state["patch_errors"]
     eng2._drop_task("done", fail=False)  # end the task -> next decision
     eng2.tick()

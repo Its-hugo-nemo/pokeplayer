@@ -88,13 +88,19 @@ def test_patch_is_atomic_on_any_error():
     assert mem.lessons == []
 
 
-def test_patch_rejects_unknown_keys_and_bad_goal():
+def test_patch_rejects_unknown_keys_and_allows_custom_goal():
     mem = ModelMemory()
     led = _ledger()
     _, errors = mem.apply_patch({"plan": "do stuff"}, ledger=led, world=WORLD, step=5)
     assert any("unknown patch keys" in e for e in errors)
-    _, errors = mem.apply_patch({"goal_focus": "beat_mewtwo"}, ledger=led, world=WORLD, step=5)
-    assert any("not in" in e for e in errors)
+    applied, errors = mem.apply_patch({"goal_focus": "Catch Drowzee before Surge"},
+                                      ledger=led, world=WORLD, step=5)
+    assert not errors and applied["goal_focus"] == "Catch Drowzee before Surge"
+    assert mem.goal_focus == "Catch Drowzee before Surge"
+    _, errors = mem.apply_patch({"goal_focus": "x" * 100}, ledger=led, world=WORLD, step=6)
+    assert any("longer than" in e for e in errors)
+    _, errors = mem.apply_patch({"goal_focus": "break the loop"}, ledger=led, world=WORLD, step=7)
+    assert any("control/loop" in e for e in errors)
 
 
 def test_patch_rejects_done_goal():

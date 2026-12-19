@@ -66,6 +66,7 @@ def test_schema_enum_is_live_candidate_keys_and_strict():
     mp = schema["properties"]["memory_patch"]
     assert mp["additionalProperties"] is False
     assert set(mp["properties"]) == {"goal_focus", "team_plan", "lessons_add", "lessons_remove"}
+    assert mp["properties"]["goal_focus"] == {"type": "string", "maxLength": 64}
 
 
 def test_propose_valid_decision_and_static_prompt():

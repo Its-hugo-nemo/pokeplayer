@@ -61,19 +61,34 @@ def test_rotation_filters_out_expired_goal_candidates():
     assert "train(even=1,spread=2)" not in keys
     goals = {goal_for_task(t) for t in cands if goal_for_task(t)}
     assert goals and "even_party" not in goals
-    # Next in cycle after even_party is complete_pokedex; catch candidates exist.
-    assert "complete_pokedex" in goals
+    # No fixed rotation target: all alternate goals stay offered for the model.
+    assert len(goals) >= 2
 
 
-def test_rotation_target_cycle():
+def test_custom_goal_is_accepted_and_persists():
     mem = ModelMemory()
     eng, _driver, st = _engine(mem)
     led = ProgressLedger.from_state(st, WORLD, extra={})
-    tasks = [Task("train", (("even", 1), ("spread", 2))),
-             Task("catch", (("map", "Route3"), ("species_id", 27))),
-             Task("explore", (("map", "Route3"),))]
-    assert eng._goal_rotation_target(tasks, led, "even_party") == "complete_pokedex"
-    assert eng._goal_rotation_target(tasks, led, "complete_pokedex") == "explore_world"
+    assert mem.set_goal_focus("Catch Drowzee on Route 11", step=1, now=time.time())
+    chosen = Task("catch", (("map", "Route11"), ("species_id", 96)))
+    prop = Proposal(order=chosen.key, why="working my custom plan", team="", loss_review="",
+                    memory_patch={}, ok=True)
+    eng._commit_commander_decision(prop, chosen, held=False, error="", state=st, ledger=led)
+    assert mem.goal_focus == "Catch Drowzee on Route 11"
+
+
+def test_commit_accepts_model_custom_goal_when_cap_due():
+    mem = ModelMemory()
+    mem.set_goal_focus("even_party", step=10, now=time.time() - GOAL_FOCUS_MAX_SECONDS - 5)
+    eng, _driver, st = _engine(mem)
+    led = ProgressLedger.from_state(st, WORLD, extra={})
+    chosen = Task("explore", (("map", "Route3"),))
+    prop = Proposal(order=chosen.key, why="explore my own way", team="", loss_review="",
+                    memory_patch={"goal_focus": "Map the Route 3 ledges"}, ok=True)
+    now = time.time()
+    eng._commit_commander_decision(prop, chosen, held=False, error="", state=st, ledger=led)
+    assert eng.memory.goal_focus == "Map the Route 3 ledges"
+    assert eng.memory.goal_focus_since >= int(now)
 
 
 def test_commit_overrides_stale_goal_when_cap_due():
@@ -100,8 +115,10 @@ def test_expired_active_goal_order_is_dropped_for_rotation():
 
     class FakeCmd:
         def propose(self, digest, context_version=None):
-            order = digest["candidates"][0]["key"]
-            picked.append((order, list(digest["candidates"])))
+            cands = list(digest["candidates"])
+            work = [c for c in cands if c.get("kind") not in ("heal", "restock", "shop", "quest")]
+            order = (work or cands)[0]["key"]
+            picked.append((order, cands))
             return Proposal(order=order, why="rotate", team="", loss_review="",
                             memory_patch={}, ok=True)
 

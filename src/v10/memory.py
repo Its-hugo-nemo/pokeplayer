@@ -39,6 +39,7 @@ GOAL_IDS: Tuple[str, ...] = (
 )
 
 GOAL_FOCUS_MAX_SECONDS = 30 * 60  # hard cap: rotate the active goal every <=30 min
+GOAL_FOCUS_MAX_LEN = 64          # canonical IDs or a model-invented custom goal
 
 MAX_LESSONS = 8
 MAX_TEAM_TARGETS = 4
@@ -256,15 +257,20 @@ class ModelMemory:
 
         new_focus = None
         if "goal_focus" in patch:
-            gf = str(patch.get("goal_focus") or "").strip()
-            if gf and gf not in GOAL_IDS:
-                errors.append(f"goal_focus {gf!r} not in {GOAL_IDS}")
-            elif gf and ledger is not None and world is not None:
+            gf = _clean_text(patch.get("goal_focus", ""), GOAL_FOCUS_MAX_LEN + 1)
+            if len(gf) > GOAL_FOCUS_MAX_LEN:
+                errors.append(f"goal_focus longer than {GOAL_FOCUS_MAX_LEN} chars")
+            elif gf and is_forbidden_plan_text(gf):
+                errors.append("goal_focus contains control/loop talk")
+            elif gf and gf in GOAL_IDS and ledger is not None and world is not None:
                 try:
                     if ledger.goals(world).get(gf, {}).get("done"):
                         errors.append(f"goal_focus {gf!r} is already done")
                 except Exception:
                     pass
+            # Any other short text is a custom goal the model defined (e.g.
+            # "Catch Drowzee" or "Make Abra battle-ready"); only canonical IDs
+            # are checked against ledger progress/done.
             new_focus = gf
 
         new_team = None

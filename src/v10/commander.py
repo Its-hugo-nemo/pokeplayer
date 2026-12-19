@@ -51,8 +51,9 @@ COMMANDER_SYSTEM_PROMPT = (
     "do not invent extra commands here.\n"
     "- `loss_review`: if `loss_review_needed` is true, <= 500 chars explaining the loss and the "
     "changed approach; otherwise an empty string.\n"
-    "- `memory_patch`: an object with only these optional keys: `goal_focus` (one of "
-    + "|".join(GOAL_IDS) + "), `team_plan` ({summary <= 220 chars, lead_slot 0..6, "
+    "- `memory_patch`: an object with only these optional keys: `goal_focus` (a canonical goal: "
+    + "|".join(GOAL_IDS) + ", OR a short custom goal label you invent (<=64 chars) such as "
+    "\"Catch Drowzee\" or \"Make Abra battle-ready\"), `team_plan` ({summary <= 220 chars, lead_slot 0..6, "
     "targets: <= 4 objects {species_id, role <= 48 chars}}), `lessons_add` (<= 2 objects: "
     "{text <= 160 chars, evidence_step (any real step from facts/outcomes/current/older failures, "
     "never a future step), bind_kind: "
@@ -83,13 +84,16 @@ COMMANDER_SYSTEM_PROMPT = (
     "working toward whenever work changes: catch -> complete_pokedex, train(even) -> even_party, "
     "explore -> explore_world, gym challenge -> all_gym_badges, other major trainer -> "
     "beat_major_trainers, Elite Four -> beat_elite_four. Never leave `goal_focus` stuck on an "
-    "old goal such as all_gym_badges while doing training, catching, exploration or PC work.\n"
+    "old goal such as all_gym_badges while doing training, catching, exploration or PC work. "
+    "Custom goals are allowed and persist until you change them; use one when your plan is "
+    "more specific than a canonical goal, and repeat it in goal_focus when continuing that plan.\n"
     "HARD 30-MINUTE GOAL CAP: an active goal may last at most 30 minutes (plan "
     "`goal_focus_age_seconds` vs `goal_focus_max_seconds`; when due `plan.goal_rotation_due` is "
-    "true). When the cap is due, the old goal's order is dropped and candidates are filtered to "
-    "the next unfinished goal; pick one of the listed candidates for that new goal and set "
-    "`memory_patch.goal_focus` to it. Never try to hold the expired goal or pick an order for it; "
-    "rotate to keep progress balanced across pokedex, training, exploration and gyms.\n"
+    "true). When due, the expired goal's candidates are hidden and its running order is dropped; "
+    "YOU decide what to work on next — pick any remaining candidate you want (or invent a new "
+    "custom goal) and set `memory_patch.goal_focus` to that different goal. There is no fixed "
+    "rotation order. Never set the same expired goal again; choose what fits the current facts, "
+    "PC, team and unfinished work.\n"
     "Facts are read-only; never try to store facts or control/loop/blocked-route talk (avoid "
     "words like loop, stuck, blocked path, do not go, never try). Use {} if no valid memory "
     "change is needed. Learn only from the outcomes shown.\n"
@@ -169,7 +173,7 @@ def build_commander_schema(digest: Dict[str, Any]) -> Dict[str, Any]:
             "memory_patch": {
                 "type": "object",
                 "properties": {
-                    "goal_focus": {"type": "string", "enum": list(GOAL_IDS)},
+                    "goal_focus": {"type": "string", "maxLength": 64},
                     "team_plan": {
                         "type": "object",
                         "properties": {
