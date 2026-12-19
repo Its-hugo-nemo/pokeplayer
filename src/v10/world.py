@@ -852,29 +852,70 @@ class World:
         if m is None:
             return {"tile_region": {}, "region_tiles": {}}
         blocked = self.runtime_blocked_tiles(map_name) | self.static_object_tiles(map_name)
-        tile_region: Dict[Tuple[int, int], int] = {}
-        region_tiles: Dict[int, List[Tuple[int, int]]] = {}
-        rid = 0
+        # Strongly connected components (Kosaraju), NOT a forward flood fill.
+        # A flood fill from the first walkable tile absorbs every tile reachable
+        # from it even when they cannot get back (Route 4's west->east ledge
+        # slope merges the east pocket into the west region); the router then
+        # claims the east pocket is in the same region as MtMoon's warp (32,5)
+        # and plans an unreachable warp instead of the real loop.  SCC keeps
+        # one-way tiles in separate regions so warp/border edges are valid.
+        tiles: List[Tuple[int, int]] = []
+        adj: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
         for y in range(m.height):
             if y >= len(m.collision):
                 break
-            row = m.collision[y]
-            for x in range(min(m.width, len(row))):
-                if ((x, y) in tile_region or not m.walkable(x, y)
-                        or (x, y) in blocked):
+            for x in range(min(m.width, len(m.collision[y]))):
+                xy = (x, y)
+                if not m.walkable(x, y) or xy in blocked:
                     continue
-                q = deque([(x, y)])
-                tile_region[(x, y)] = rid
-                cells = [(x, y)]
-                while q:
-                    cur = q.popleft()
-                    for nxt in self._neighbors(m, cur, avoid=blocked, warp_tiles=set()):
-                        if nxt not in tile_region:
-                            tile_region[nxt] = rid
-                            cells.append(nxt)
-                            q.append(nxt)
-                region_tiles[rid] = cells
-                rid += 1
+                tiles.append(xy)
+                adj[xy] = []
+        for xy in tiles:
+            for nxt in self._neighbors(m, xy, avoid=blocked, warp_tiles=set()):
+                if nxt in adj:
+                    adj[xy].append(nxt)
+        radj: Dict[Tuple[int, int], List[Tuple[int, int]]] = {xy: [] for xy in tiles}
+        for xy, outs in adj.items():
+            for nxt in outs:
+                radj[nxt].append(xy)
+        # iterative DFS for finishing order
+        seen: Set[Tuple[int, int]] = set()
+        order: List[Tuple[int, int]] = []
+        for start in tiles:
+            if start in seen:
+                continue
+            seen.add(start)
+            stack: List[Tuple[Tuple[int, int], int]] = [(start, 0)]
+            while stack:
+                node, idx = stack[-1]
+                outs = adj[node]
+                if idx < len(outs):
+                    stack[-1] = (node, idx + 1)
+                    nxt = outs[idx]
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append((nxt, 0))
+                else:
+                    stack.pop()
+                    order.append(node)
+        tile_region: Dict[Tuple[int, int], int] = {}
+        region_tiles: Dict[int, List[Tuple[int, int]]] = {}
+        rid = 0
+        for start in reversed(order):
+            if start in tile_region:
+                continue
+            q = deque([start])
+            tile_region[start] = rid
+            cells = [start]
+            while q:
+                cur = q.popleft()
+                for nxt in radj.get(cur, ()):
+                    if nxt not in tile_region:
+                        tile_region[nxt] = rid
+                        cells.append(nxt)
+                        q.append(nxt)
+            region_tiles[rid] = cells
+            rid += 1
         cached = {"tile_region": tile_region, "region_tiles": region_tiles}
         self._region_cache[map_name] = cached
         return cached
@@ -895,6 +936,40 @@ class World:
                 if t in r and (best is None or dist < best[0]):
                     best = (dist, r[t])
         return best[1] if best is not None else None
+
+    def _internal_region_edges(self, map_name: str) -> Dict[int, List["RegionEdge"]]:
+        """Directed intra-map edges between SCC regions (ledges / one-way steps).
+
+        Called lazily when ``find_region_route`` expands a node, so large maps
+        with one region pay nothing.  Internal hops are traversed by Dijkstra
+        but omitted from the returned edge list: the tile A* handles the actual
+        in-map movement between the existing warp/border hops.
+        """
+        cache = getattr(self, "_internal_region_edge_cache", None)
+        if cache is None:
+            cache = {}
+            self._internal_region_edge_cache = cache
+        if map_name in cache:
+            return cache[map_name]
+        out: Dict[int, List["RegionEdge"]] = {}
+        m = self.maps.get(map_name)
+        if m is None:
+            cache[map_name] = out
+            return out
+        reg = self.regions(map_name)
+        tr = reg["tile_region"]
+        blocked = self.runtime_blocked_tiles(map_name) | self.static_object_tiles(map_name)
+        seen: Set[Tuple[int, int]] = set()
+        for xy, rid in tr.items():
+            for nxt in self._neighbors(m, xy, avoid=blocked, warp_tiles=set()):
+                nrid = tr.get(nxt)
+                if nrid is None or nrid == rid or (rid, nrid) in seen:
+                    continue
+                seen.add((rid, nrid))
+                out.setdefault(rid, []).append(
+                    RegionEdge(map_name, rid, map_name, nrid, "internal"))
+        cache[map_name] = out
+        return out
 
     def _build_region_graph(self) -> Dict[Tuple[str, int], List[RegionEdge]]:
         if self._region_graph_cache is not None:
@@ -983,14 +1058,18 @@ class World:
                 hops: List[RegionEdge] = []
                 while cur != start:
                     parent_node, e = prev[cur]
-                    hops.append(e)
+                    if e.kind != "internal":
+                        hops.append(e)
                     cur = parent_node
                 hops.reverse()
                 result = hops
                 break
-            for e in graph.get(cur, []):
+            cur_map_name, cur_rid = cur
+            expanded = list(graph.get(cur, []))
+            expanded.extend(self._internal_region_edges(cur_map_name).get(cur_rid, []))
+            for e in expanded:
                 nxt = (e.to_map, e.to_region)
-                nd = d + (1 if e.kind == "border" else 2)
+                nd = d + (1 if e.kind in ("border", "internal") else 2)
                 if nd < dist.get(nxt, 10 ** 9):
                     dist[nxt] = nd
                     prev[nxt] = (cur, e)

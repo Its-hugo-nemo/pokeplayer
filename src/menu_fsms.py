@@ -392,6 +392,15 @@ class PartyMenuFSM:
             _, st = self.driver.tap_button(btn, predicate=lambda s, p=prev_c: s.start_menu_cursor != p, max_frames=24)
 
         ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "PARTY_MENU", max_frames=90)
+        # START opens the menu with a short input lock: the immediate A can be
+        # swallowed while START_MENU is still animating (live: "Failed to enter
+        # PARTY_MENU from Start Menu"), then the second A enters.  Retry bounded.
+        for _ in range(2):
+            if ok:
+                break
+            if st.ui_screen != "START_MENU":
+                break
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "PARTY_MENU", max_frames=90)
         if not ok:
             st = _unwind_to_overworld(self.driver)
             return MenuResult(False, "FAILED", "Failed to enter PARTY_MENU from Start Menu.", st)
@@ -492,6 +501,17 @@ class PartyMenuFSM:
             max_frames=90,
         )
         st = _unwind_to_overworld(self.driver)
+        # B presses sent while the party-menu slide is still settling can be
+        # swallowed, leaving START_MENU open; close it with bounded verified B.
+        for _ in range(3):
+            if st.ui_screen == "OVERWORLD" and not st.field_locked:
+                break
+            if st.ui_screen != "START_MENU":
+                break
+            _, st = self.driver.tap_button(
+                "B", predicate=lambda s: s.ui_screen == "OVERWORLD" and not s.field_locked,
+                max_frames=90,
+            )
         if _lead_pid(st) == target_pid:
             return MenuResult(True, "OK", f"Swapped {target.species} into Lead Slot 1.", st)
         return MenuResult(False, "FAILED",

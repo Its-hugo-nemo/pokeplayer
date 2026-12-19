@@ -1220,11 +1220,18 @@ class EngineV10:
             # excluded), the even-train order is always offered first.  It must NOT
             # depend on memory.goal_focus: the commander overwrote goal_focus back to
             # beat_major_trainers and the weakest mons sat at L4-8 all session.
+            # Exception: before Bill's S.S. Ticket, Cerulean's south exit is script-
+            # blocked and low-level west Kanto is unreachable; offer the ticket quest
+            # instead of training on high-level Route4.
             try:
-                from .ledger import even_party_state
-                lv = [int(p.level) for p in state.party if not getattr(p, "is_egg", False)]
-                if len(lv) >= 2 and not even_party_state(lv)[0]:
-                    cands.append(Task("train", (("even", 1), ("spread", 2))))
+                from .planner import needs_bill_ss_ticket
+                if needs_bill_ss_ticket(state):
+                    cands.append(Task("quest", (("id", "bill_ss_ticket"),)))
+                else:
+                    from .ledger import even_party_state
+                    lv = [int(p.level) for p in state.party if not getattr(p, "is_egg", False)]
+                    if len(lv) >= 2 and not even_party_state(lv)[0]:
+                        cands.append(Task("train", (("even", 1), ("spread", 2))))
             except Exception:
                 pass
         try:
