@@ -809,10 +809,14 @@ class World:
     def static_object_tiles(self, map_name: str) -> Set[Tuple[int, int]]:
         """Tiles that static map objects seal until an item/event clears them.
 
-        Only CutTree objects: the packed map marks their tile walkable, so the
+        CutTree objects: the packed map marks their tile walkable, so the
         region graph used to route through a cuttable tree the game refuses to
         step onto (Route 2 (16,62)/(15,69) sealed both ways north; the route
-        picked the tree-blocked gatehouse warp forever).  Trainers, NPCs and
+        picked the tree-blocked gatehouse warp forever).
+        Snorlax: Route 12's Snorlax at (14,70) seals the one-tile corridor to
+        the north gatehouse; without treating it as a wall the router picked
+        the blocked north warp while the live walk avoid correctly refused it,
+        trapping the bot at the Route 11 border.  Trainers, other NPCs and
         item balls are NOT permanent walls (defeated trainers are passable;
         item balls are pickups), so they stay out of the region graph and are
         handled by ``note_blocked`` once a walk step learns the tile is solid.
@@ -827,7 +831,8 @@ class World:
                 ox, oy = getattr(o, "x", None), getattr(o, "y", None)
                 if ox is None or oy is None:
                     continue
-                if "CutTree" in str(getattr(o, "script", "") or ""):
+                script = str(getattr(o, "script", "") or "")
+                if "CutTree" in script or "Snorlax" in script:
                     tiles.add((int(ox), int(oy)))
         self._static_object_cache[str(map_name)] = tiles
         return tiles
