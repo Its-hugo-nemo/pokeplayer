@@ -265,6 +265,12 @@ class World:
         # graph so the router picks another way round instead of failing the
         # same edge forever.
         self.banned_region_edges: Dict[Tuple, float] = {}
+        # Maps the current game state cannot enter yet (story-locked gates).
+        # Set from live RAM by the runner (set_state_locks): Saffron City's four
+        # gate guards refuse entry until the player holds Tea, so the static
+        # router must not pick its shortcut through Saffron (Route12 fix follow-on:
+        # the bot bounced at Route6_NorthEntrance guard dialogue forever).
+        self.locked_maps: Set[str] = set()
         self._blocked_at: Dict[str, Dict[Tuple[int, int], float]] = {}
         self._blocked_strikes: Dict[str, Dict[Tuple[int, int], int]] = {}
         self._clock = time.monotonic
@@ -786,6 +792,32 @@ class World:
             self._invalidate_region_caches()
         return dropped
 
+    def locked_maps_for(self, state: Any) -> Set[str]:
+        """Story-locked maps for this live state (currently: Saffron before Tea).
+
+        Saffron City's gate guards block all four entrances with a scripted
+        "road's closed" dialogue until the player has the Tea key item, so
+        routing through Saffron (or targeting its Mart/Center/Gym) is a dead end.
+        """
+        try:
+            items = getattr(getattr(state, "bag", None), "key_items", None) or []
+            has_tea = any(str(getattr(it, "name", "") or "").strip().lower() == "tea"
+                          and int(getattr(it, "qty", 0) or 0) > 0 for it in items)
+        except Exception:
+            return set()
+        if has_tea:
+            return set()
+        return {n for n in self.maps if n == "SaffronCity" or n.startswith("SaffronCity_")}
+
+    def set_state_locks(self, state: Any) -> None:
+        """Refresh locked_maps from state; invalidate map/region route caches on change."""
+        new = self.locked_maps_for(state)
+        if new == self.locked_maps:
+            return
+        self.locked_maps = set(new)
+        self._route_graph_cache.clear()
+        self._region_route_cache.clear()
+
     ROUTE_EDGE_BAN_TTL_SEC = 300.0
 
     def ban_region_edge(self, key: Tuple, ttl: Optional[float] = None) -> bool:
@@ -1072,8 +1104,12 @@ class World:
             return None
         self._prune_blocked()
         self._prune_banned_edges()
+        locked = frozenset(getattr(self, "locked_maps", set()) or ())
+        if to_map in locked and to_map != from_map:
+            return None
         key = (from_map, int(from_xy[0]), int(from_xy[1]), to_map,
-               (int(to_xy[0]), int(to_xy[1])) if to_xy is not None else None)
+               (int(to_xy[0]), int(to_xy[1])) if to_xy is not None else None,
+               tuple(sorted(locked)))
         if key in self._region_route_cache:
             return self._region_route_cache[key]
         start_region = self.region_of(from_map, from_xy)
@@ -1118,6 +1154,8 @@ class World:
             expanded = list(graph.get(cur, []))
             expanded.extend(self._internal_region_edges(cur_map_name).get(cur_rid, []))
             for e in expanded:
+                if e.to_map in locked and e.to_map != from_map:
+                    continue
                 nxt = (e.to_map, e.to_region)
                 nd = d + (1 if e.kind in ("border", "internal") else 2)
                 if nd < dist.get(nxt, 10 ** 9):
@@ -1164,6 +1202,8 @@ class World:
                 continue
             for e in self._edges_from(cur):
                 if e.to_map not in self.maps:
+                    continue
+                if e.to_map in getattr(self, "locked_maps", ()) and e.to_map != start_map:
                     continue
                 nd = d + (1 if e.kind == "border" else 2)
                 if nd < dist.get(e.to_map, 10 ** 9):

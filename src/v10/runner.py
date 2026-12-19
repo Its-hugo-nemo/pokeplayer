@@ -962,6 +962,10 @@ class EngineV10:
         state, ledger = self._observe()
         self.ledger = ledger
         self.ctx.state = state
+        try:
+            self.world.set_state_locks(state)
+        except Exception:
+            pass
         self.ctx.ledger = ledger
         self.guard.observe_ledger(ledger)
         fp_durable = durable_fingerprint(ledger)
