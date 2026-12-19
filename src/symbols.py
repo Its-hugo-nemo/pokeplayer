@@ -17,6 +17,10 @@ DEFAULT_SYMBOLS: Dict[str, int] = {
     "gBackupMapLayout": 0x03005040,
     "gMain": 0x030030F0,
     "sLockFieldControls": 0x03000F9C,
+    # Bill's PC storage cursor (static EWRAM symbols from the .sym file); used by
+    # PCStorageFSM closed-loop navigation.
+    "sCursorArea": 0x02039820,
+    "sCursorPosition": 0x02039821,
     "gMapHeader": 0x02036DFC,
     "gObjectEvents": 0x02036E38,
     "gPlayerAvatar": 0x02037078,

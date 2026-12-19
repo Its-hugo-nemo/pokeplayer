@@ -1603,21 +1603,35 @@ class CatchSkill:
 
 
 class PCSkill:
-    """Swap one boxed mon into the party through Bill's PC.
+    """Swap one boxed mon into the party through Bill's PC (FRLG controls).
 
-    Bill's PC is the MB_PC (0x83) metatile at (11,1) in every PokemonCenter_1F
-    (LAYOUT_POKEMON_CENTER_1F; (12,1)/(13,1) are MB_REGION_MAP town-map tiles);
-    the player stands at (11,2), faces UP and opens it.  Opening produces dialogue
-    and the PC main menu (default selection = Pokemon Storage), which the
-    runner's modal handler advances; PC_STORAGE is left to this skill by the
-    runner's modal-skip rule.  The code deposits the lowest-level non-egg party
-    member when the party is full, then withdraws the requested box slot.
+    Verified flow (pokefirered sources):
+      stand (11,2) faces UP -> A boots the PC.
+      Intro textboxes (each needs one A): "Booted up the PC." -> "Which PC
+      should be accessed?" script menu (Bill's PC is entry 0; A picks it) ->
+      "Accessed BILL's PC." -> "POKéMON Storage System opened." -> the storage
+      MAIN MENU task (Task_PCMainMenu) with entries WITHDRAW POKéMON (0),
+      DEPOSIT POKéMON (1), MOVE POKéMON (2), MOVE ITEMS (3), SEE YA! (4);
+      cursor starts at 0.  With a full party WITHDRAW is refused ("Your party
+      is full."), so we press DOWN + A to pick DEPOSIT: EnterPokeStorage
+      (OPTION_DEPOSIT) starts the cursor in the PARTY column; deposit() moves
+      to the slot, A (STORE), A (confirm), A (confirm default box).  Leaving
+      the box is B -> answer NO to "Continue box operations?" (OnBPressed) ->
+      FieldTask_ReturnToPcMenu re-opens the MAIN MENU with the cursor on
+      DEPOSIT (sPreviousBoxOption): UP + A picks WITHDRAW (now allowed).
+      In OPTION_WITHDRAW the cursor starts at box slot 0; withdraw() moves UP
+      to the BOX TITLE and scrolls boxes with LEFT/RIGHT (button mode HELP:
+      L/R are Help), DOWN re-enters the box grid at position 2, navigates to
+      the wanted slot, A (WITHDRAW menu) + A withdraws into the party.
+      Exiting: B -> NO (returns to main menu), then B at the main menu is
+      SEE YA and unlocks the field.
     """
 
     name = "pc"
-    max_steps_budget = 1200
+    max_steps_budget = 1800
     PC_TILE = (11, 1)
     PC_STAND = (11, 2)
+    _YES_NO_KEYS = ("DOWN", "RIGHT", "UP", "LEFT")
 
     def __init__(self, box: int, box_slot: int, mon: str = "", lvl: int = 0,
                  party_slot: int = 0) -> None:
@@ -1629,8 +1643,34 @@ class PCSkill:
         self._center: str = ""
         self._nav: Optional[NavigateSkill] = None
         self._deposited = False
+        self._deposit_slot = 0
         self._withdrawn = False
-        self._close_tries = 0
+        self._last_target: Any = None
+        self._no_key: str = ""
+        self._phase = "boot"
+        self._resend = 0
+        self._menu_tries = 0
+        self._exit_tries = 0
+        self._boot_tries = 0
+
+    # ----- helpers -------------------------------------------------------
+    @staticmethod
+    def _party(st: GameStateV2) -> List[Any]:
+        return [p for p in (getattr(st, "party", None) or [])
+                if not getattr(p, "is_egg", False)]
+
+    def _read(self, ctx: SkillContext) -> GameStateV2:
+        st = ctx.driver.decoder.read_state()
+        ctx.state = st
+        return st
+
+    def _wait(self, ctx: SkillContext, n: int) -> GameStateV2:
+        ctx.driver.wait_until(lambda s: False, max_frames=max(1, int(n)))
+        return self._read(ctx)
+
+    def _tap(self, ctx: SkillContext, btn: str, max_frames: int = 45) -> GameStateV2:
+        ctx.driver.tap_button(btn, max_frames=max_frames)
+        return self._read(ctx)
 
     def _pick_center(self, ctx: SkillContext, st: GameStateV2) -> str:
         if st.map_name.endswith("_PokemonCenter_1F"):
@@ -1669,7 +1709,61 @@ class PCSkill:
         slot, _ = min(party, key=lambda t: (int(getattr(t[1], "level", 0) or 0), t[0]))
         return int(slot)
 
-    def _open_pc(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+    def _enter_storage(self, ctx: SkillContext, how: str) -> Tuple[bool, GameStateV2]:
+        """Press the storage MAIN MENU choice for `how` and wait for PC_STORAGE.
+
+        how: "deposit" (cursor 0 -> DOWN + A), "withdraw" (cursor 0 -> A),
+             "withdraw_return" (cursor on DEPOSIT=1 after FieldTask_ReturnToPcMenu
+             -> UP + A).
+        """
+        if how == "deposit":
+            self._tap(ctx, "DOWN", 24)
+            self._wait(ctx, 10)
+        elif how == "withdraw_return":
+            self._tap(ctx, "UP", 24)
+            self._wait(ctx, 10)
+        self._tap(ctx, "A", 45)
+        ok, st = ctx.driver.wait_until(lambda q: q.ui_screen == "PC_STORAGE", max_frames=450)
+        ctx.state = st
+        return (st.ui_screen == "PC_STORAGE"), st
+
+    def _exit_storage_to_menu(self, ctx: SkillContext) -> Tuple[bool, GameStateV2, str]:
+        """B -> answer NO to "Continue box operations?" (OnBPressed) -> main menu.
+
+        The yes/no window cursor starts on YES (stays in the box).  The toggle
+        key for NO is tried adaptively once and cached; a wrong trial picks YES
+        and simply returns to the storage, so retrying is safe.
+        """
+        keys = self._YES_NO_KEYS
+        if self._no_key:
+            keys = (self._no_key,) + tuple(k for k in keys if k != self._no_key)
+        for key in keys:
+            st = self._read(ctx)
+            if st.ui_screen != "PC_STORAGE":
+                return True, st, key
+            self._tap(ctx, "B", 60)
+            self._wait(ctx, 22)
+            self._tap(ctx, key, 24)
+            self._wait(ctx, 6)
+            self._tap(ctx, "A", 60)
+            ok, st = ctx.driver.wait_until(lambda q: q.ui_screen != "PC_STORAGE", max_frames=150)
+            ctx.state = st
+            if ok:
+                return True, st, key
+            # picked YES (continue in box): let the storage settle, try next key
+            self._wait(ctx, 40)
+        st = self._read(ctx)
+        return False, st, ""
+
+    def _finish(self, st: GameStateV2, detail_ok: str, action_key: str, ok: bool) -> SkillOutcome:
+        return SkillOutcome(
+            "done" if ok else "running",
+            detail_ok if ok else "closing Bill's PC",
+            action_key, progress=True, done=ok, state=st,
+        )
+
+    # ----- travelling to the PC -----------------------------------------
+    def _travel(self, ctx: SkillContext, st: GameStateV2) -> Optional[SkillOutcome]:
         world = ctx.world
         if not self._center:
             self._center = self._pick_center(ctx, st)
@@ -1681,7 +1775,7 @@ class PCSkill:
                 self._nav = NavigateSkill(self._center)
             return self._nav.step(ctx)
         stand = self.PC_STAND
-        if (st.x, st.y) != stand:
+        if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False) and (st.x, st.y) != stand:
             avoid = _visible_object_avoid(st, world)
             path = _path_avoiding(world, st.map_name, (st.x, st.y), stand, avoid,
                                   allow_goal_blocked=True, avoid_warps=True)
@@ -1695,55 +1789,155 @@ class PCSkill:
             return SkillOutcome("running", f"walking to PC: {detail}",
                                 f"pc:walk:{st.x}:{st.y}",
                                 progress=status in ("ok", "map_changed"), state=ctx.state)
-        # At the PC stand: turn UP and press A.  Facing in RAM can be stale, so
-        # send a real directional press then A in one tick; modal screens are
-        # advanced by the runner until PC_STORAGE appears.
-        _, s2 = ctx.driver.press_and_wait(["UP"], hold_frames=10, release_frames=6, max_frames=24)
-        ctx.state = s2
-        _, s3 = ctx.driver.tap_button("A", max_frames=45)
-        ctx.state = s3
-        return SkillOutcome("running", "opening Bill's PC", "pc:open", progress=True, state=s3)
+        return None
 
-    def _close_pc(self, ctx: SkillContext) -> Optional[SkillOutcome]:
-        """Press B until the PC menu/turn-off animation returns to the overworld."""
-        st = ctx.state
-        assert st is not None
-        for _ in range(4):
-            if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False):
-                break
-            _, s2 = ctx.driver.tap_button("B", max_frames=60)
-            ctx.state = s2
-            st = s2
-            self._close_tries += 1
-        if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False):
-            target = self._last_target
-            return SkillOutcome(
-                "done",
-                f"PC swap: deposited weakest party member and withdrew "
-                f"{getattr(target, 'species', self.mon)} L{getattr(target, 'level', self.lvl)} "
-                f"from Box {self.box} slot {self.box_slot}",
-                "pc:swap:ok", progress=True, done=True, state=st)
-        if self._close_tries >= 12:
-            return SkillOutcome("done", "PC swap finished; PC UI close pending",
-                                "pc:swap:ok", progress=True, done=True, state=st)
-        return SkillOutcome("running", "closing Bill's PC", "pc:close", progress=True, state=st)
-
+    # ----- phases ---------------------------------------------------------
     def step(self, ctx: SkillContext) -> SkillOutcome:
         st = ctx.state
         assert st is not None
         if not st.in_game or st.in_battle:
             return SkillOutcome("running", "waiting for overworld", "pc:wait")
-        if self._withdrawn:
-            return self._close_pc(ctx)
-        if st.ui_screen != "PC_STORAGE":
-            return self._open_pc(ctx, st)
-        target = self._target_box_mon(st)
-        if target is None:
-            return SkillOutcome("failed", f"PC Box {self.box} slot {self.box_slot} has no mon",
-                                "pc:nomon", state=st)
-        party = [p for p in (getattr(st, "party", None) or []) if not getattr(p, "is_egg", False)]
+        if st.ui_screen != "PC_STORAGE" and st.map_name != self._center:
+            nav_out = self._travel(ctx, st)
+            if nav_out is not None:
+                return nav_out
+            st = self._read(ctx)
+        if self._phase == "boot":
+            return self._phase_boot(ctx, st)
+        if self._phase == "intro":
+            return self._phase_intro(ctx, st)
+        if self._phase == "choose":
+            return self._phase_choose(ctx, st)
+        if self._phase == "deposit":
+            return self._phase_deposit(ctx, st)
+        if self._phase == "leave_deposit":
+            return self._phase_leave_deposit(ctx, st)
+        if self._phase == "choose_withdraw_ret":
+            return self._phase_choose_withdraw_ret(ctx, st)
+        if self._phase == "withdraw":
+            return self._phase_withdraw(ctx, st)
+        if self._phase == "exit_storage":
+            return self._phase_exit_storage(ctx, st)
+        if self._phase == "exit_menu":
+            return self._phase_exit_menu(ctx, st)
+        self._phase = "boot"
+        return SkillOutcome("running", "PC: restarting control flow", "pc:reinit")
+
+    def _phase_boot(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        if st.map_name != self._center:
+            return self._travel(ctx, st) or SkillOutcome("running", "walking to PC", "pc:walkto")
+        if (st.x, st.y) != self.PC_STAND or st.ui_screen != "OVERWORLD" or getattr(st, "field_locked", False):
+            if st.ui_screen != "OVERWORLD" or getattr(st, "field_locked", False):
+                # leftover modal/dialogue at the stand: back out with B
+                self._tap(ctx, "B", 60)
+                return SkillOutcome("running", "clearing PC screen before boot", "pc:preclear", state=ctx.state)
+            return self._travel(ctx, st) or SkillOutcome("running", "walking to PC", "pc:walkto")
+        self._boot_tries += 1
+        if self._boot_tries > 4:
+            return SkillOutcome("failed", "PC did not boot after 4 tries", "pc:boot:fail",
+                                reason="pc_ui", required_state="overworld")
+        _, s2 = ctx.driver.press_and_wait(["UP"], hold_frames=10, release_frames=6, max_frames=24)
+        _, s3 = ctx.driver.tap_button("A", max_frames=45)
+        ctx.state = s3
+        # wait for the boot message/script to begin (field locked or text present)
+        ok, s4 = ctx.driver.wait_until(
+            lambda q: bool(getattr(q, "field_locked", False)) or q.ui_screen != "OVERWORLD"
+            or "pc" in (q.dialogue or "").lower(), max_frames=120)
+        ctx.state = s4
+        self._phase = "intro"
+        self._resend = 0
+        self._intro_dlg = str(s4.dialogue or "")
+        return SkillOutcome("running", "opening Bill's PC", "pc:open", progress=True, state=s4)
+
+    def _phase_intro(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        """Advance the four intro textboxes/scripts with A, verified by dialogue."""
+        if st.ui_screen == "PC_STORAGE":
+            self._phase = "deposit"
+            return SkillOutcome("running", "PC storage already open", "pc:storage", progress=True, state=st)
+        dlg = (st.dialogue or "")
+        low = dlg.lower()
+        if low.startswith("booted up the pc") or "booted" in low:
+            self._wait(ctx, 18)
+            self._tap(ctx, "A", 45)
+            self._resend = 0
+            self._last_dialogue = dlg
+            # next: "Which PC should be accessed?" + script menu
+            ok, s = ctx.driver.wait_until(lambda q: "which pc" in (q.dialogue or "").lower(), max_frames=120)
+            ctx.state = s
+            return SkillOutcome("running", "PC: advancing Booted -> Which PC", "pc:intro:1",
+                                progress=True, state=s)
+        if "which pc" in low or "access which" in low:
+            # Give the multichoice script menu time to finish printing & appear,
+            # then A selects the first entry (BILL'S PC - where the player is).
+            self._wait(ctx, 55)
+            ok = False
+            s = st
+            for _k in range(4):
+                self._tap(ctx, "A", 45)
+                ok, s = ctx.driver.wait_until(
+                    lambda q: "which pc" not in (q.dialogue or "").lower()
+                    or q.ui_screen != "OVERWORLD", max_frames=170)
+                if ok:
+                    break
+            ctx.state = s
+            if not ok:
+                return SkillOutcome("failed", "PC: Which PC menu did not accept A", "pc:intro:2fail",
+                                    reason="pc_ui", required_state="overworld")
+            return SkillOutcome("running", "PC: advancing Which PC -> Accessed", "pc:intro:2",
+                                progress=True, state=s)
+        if "accessed" in low:
+            self._wait(ctx, 18)
+            self._tap(ctx, "A", 45)
+            self._resend = 0
+            ok, s = ctx.driver.wait_until(lambda q: "storage" in (q.dialogue or "").lower(), max_frames=140)
+            ctx.state = s
+            return SkillOutcome("running", "PC: advancing Accessed -> Storage opened", "pc:intro:3",
+                                progress=True, state=s)
+        if "storage" in low:
+            self._wait(ctx, 18)
+            self._tap(ctx, "A", 45)
+            # A dismisses "POKeMON Storage System opened." -> ShowPokemonStorageSystemPC
+            # creates Task_PCMainMenu (5-entry storage main menu).
+            s = self._wait(ctx, 90)
+            self._phase = "choose"
+            self._menu_tries = 0
+            return SkillOutcome("running", "PC: storage main menu ready", "pc:intro:4",
+                                progress=True, state=s)
+        # unrecognised text: press A cautiously, bounded
+        self._resend += 1
+        if self._resend > 6:
+            return SkillOutcome("failed", f"PC intro text unrecognised: {dlg[:60]!r}", "pc:intro:unknown",
+                                reason="pc_ui", required_state="overworld")
+        self._tap(ctx, "A", 45)
+        return SkillOutcome("running", "PC: advancing intro dialogue", "pc:intro:?", state=ctx.state)
+
+    def _phase_choose(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        need_deposit = len(self._party(st)) >= 6 and not self._deposited
+        how = "deposit" if need_deposit else "withdraw"
+        # The storage MAIN MENU only appears after the "Storage System opened."
+        # msgbox is dismissed; an A that merely finishes text printing leaves us
+        # a step earlier.  Re-issuing the same menu input is harmless in every
+        # state: at the textbox DOWN is ignored and A dismisses it; at the
+        # 5-entry menu DOWN(0->1)+A picks DEPOSIT; in the date "party is full"
+        # error state DOWN moves the selection 0->1 and A picks DEPOSIT.
+        ok = False
+        s = st
+        for _try in range(3):
+            ok, s = self._enter_storage(ctx, how)
+            if ok:
+                break
+            self._wait(ctx, 45)
+        if not ok:
+            return SkillOutcome("failed", f"PC storage main menu did not enter storage ({how}; ui={s.ui_screen})",
+                                "pc:menu:fail", state=s)
+        self._phase = "deposit" if need_deposit else "withdraw"
+        return SkillOutcome("running", f"entered Bill's PC storage ({how})", "pc:entered",
+                            progress=True, state=s)
+
+    def _phase_deposit(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
         fsm = ctx.fsm("pc")
-        if len(party) >= 6 and not self._deposited:
+        party = self._party(st)
+        if len(party) >= 6:
             slot = self._swap_party_slot(st)
             res = fsm.deposit(slot)
             ctx.state = res.state
@@ -1751,18 +1945,103 @@ class PCSkill:
                 return SkillOutcome("failed", f"PC deposit slot {slot}: {res.detail}",
                                     "pc:deposit:fail", state=res.state)
             self._deposited = True
-            return SkillOutcome("running", f"deposited party slot {slot}; withdrawing {self.mon or target.species}",
+            self._deposit_slot = slot
+            self._phase = "leave_deposit"
+            return SkillOutcome("running", f"deposited party slot {slot}; leaving storage to pick WITHDRAW",
                                 "pc:deposit:ok", progress=True, state=res.state)
-        if len(party) < 6:
-            res = fsm.withdraw(self.box, self.box_slot)
-            ctx.state = res.state
-            if not res.ok:
-                return SkillOutcome("failed", f"PC withdraw box {self.box} slot {self.box_slot}: {res.detail}",
-                                    "pc:withdraw:fail", state=res.state)
-            self._withdrawn = True
-            self._last_target = target
-            return self._close_pc(ctx)
-        return SkillOutcome("running", "party full; preparing deposit", "pc:waitfull", state=st)
+        self._deposited = True
+        self._phase = "leave_deposit"
+        return SkillOutcome("running", "party already has room; leaving storage to pick WITHDRAW",
+                            "pc:deposit:skip", progress=True, state=st)
+
+    def _phase_leave_deposit(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        if st.ui_screen == "PC_STORAGE":
+            ok, s, key = self._exit_storage_to_menu(ctx)
+            ctx.state = s
+            if not ok:
+                return SkillOutcome("failed", "could not leave PC box after deposit",
+                                    "pc:leave:fail", state=s)
+            if key:
+                self._no_key = key
+            # wait for FieldTask_ReturnToPcMenu + fade-in of the 5-entry menu
+            self._wait(ctx, 110)
+        self._phase = "choose_withdraw_ret"
+        return SkillOutcome("running", "deposit done; picking WITHDRAW at PC menu", "pc:menu:ret",
+                            progress=True, state=ctx.state)
+
+    def _phase_choose_withdraw_ret(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        # FieldTask_ReturnToPcMenu re-created the main menu with cursor on DEPOSIT
+        # (sPreviousBoxOption).  UP -> 0 WITHDRAW, A picks it; wait out the fade.
+        ok, s = self._enter_storage(ctx, "withdraw_return")
+        if not ok:
+            return SkillOutcome("failed", f"PC menu did not enter WITHDRAW storage (ui={s.ui_screen})",
+                                "pc:menu:fail2", state=s)
+        self._phase = "withdraw"
+        return SkillOutcome("running", "entered Bill's PC storage (withdraw)", "pc:entered2",
+                            progress=True, state=s)
+
+    def _phase_withdraw(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        target = self._target_box_mon(st)
+        if target is None:
+            return SkillOutcome("failed", f"PC Box {self.box} slot {self.box_slot} has no mon",
+                                "pc:nomon", state=st)
+        fsm = ctx.fsm("pc")
+        res = fsm.withdraw(self.box, self.box_slot)
+        ctx.state = res.state
+        if not res.ok:
+            return SkillOutcome("failed", f"PC withdraw box {self.box} slot {self.box_slot}: {res.detail}",
+                                "pc:withdraw:fail", state=res.state)
+        self._withdrawn = True
+        self._last_target = target
+        self._phase = "exit_storage"
+        return SkillOutcome("running", f"withdrew {self.mon or target.species}; closing Bill's PC",
+                            "pc:withdraw:ok", progress=True, state=res.state)
+
+    def _phase_exit_storage(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        if st.ui_screen == "PC_STORAGE":
+            ok, s, key = self._exit_storage_to_menu(ctx)
+            ctx.state = s
+            if not ok:
+                return SkillOutcome("failed", "could not leave PC box after withdraw",
+                                    "pc:exit:fail", state=s)
+            if key:
+                self._no_key = key
+            self._wait(ctx, 110)
+        self._phase = "exit_menu"
+        return SkillOutcome("running", "closing Bill's PC", "pc:close:menu", progress=True, state=ctx.state)
+
+    def _phase_exit_menu(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False):
+            target = self._last_target
+            return SkillOutcome(
+                "done",
+                f"PC swap: deposited party slot {self._deposit_slot or '-'} and withdrew "
+                f"{getattr(target, 'species', self.mon)} L{getattr(target, 'level', self.lvl)} "
+                f"from Box {self.box} slot {self.box_slot}",
+                "pc:swap:ok", progress=True, done=True, state=st,
+            )
+        self._exit_tries += 1
+        if self._exit_tries > 4:
+            return SkillOutcome("done", "PC swap finished; PC UI close pending", "pc:swap:ok",
+                                progress=True, done=True, state=st)
+        if st.ui_screen == "PC_STORAGE":
+            ok, s, key = self._exit_storage_to_menu(ctx)
+            ctx.state = s
+            if key:
+                self._no_key = key
+            self._wait(ctx, 110)
+            return SkillOutcome("running", "closing Bill's PC", "pc:close:menu", progress=True, state=ctx.state)
+        # 5-entry storage main menu: B = SEE YA -> back on the "Which PC should
+        # be accessed?" script menu (EventScript_AccessPokemonStorage returns to
+        # EventScript_PCMainMenu); B there = cancel -> TurnOffPC -> overworld.
+        self._tap(ctx, "B", 60)
+        ok, s = ctx.driver.wait_until(
+            lambda q: q.ui_screen == "OVERWORLD" and not getattr(q, "field_locked", False), max_frames=150)
+        ctx.state = s
+        if ok:
+            return self._phase_exit_menu(ctx, s)
+        return SkillOutcome("running", "closing Bill's PC (second B: LOG OFF)", "pc:close:menu",
+                            progress=True, state=s)
 
 
 def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLedger) -> Any:

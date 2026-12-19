@@ -288,7 +288,9 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
         saf_res = BattleInputFSM(self.driver).execute_safari("rock")
         self.assertTrue(saf_res.ok)
 
-        # Verify PCStorageFSM Box 5 switch via R button
+        # Verify PCStorageFSM Box 5 switch: FRLG default button mode is HELP
+        # (L/R are Help), so boxes scroll via LEFT/RIGHT with the cursor on the
+        # BOX TITLE: UP enters the title, RIGHT advances the box, DOWN returns.
         self.emu.write_u8(self.sym.addr("gMain") + 0x439, 0x00)
         self.emu.write_u32(self.sym.addr("gMain") + 0x04, self.sym.addr("CB2_PokeStorage"))
         self.emu.set_current_box(1)
@@ -296,16 +298,50 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
         self.emu.set_party([m1])
         bmon = pack_gen3_pokemon(25, 1, 1, 1, exp=8000, is_box=True)
         self.emu.set_box_pokemon(5, 2, bmon)
-        pc_a = {"a": 0}
+        # RAM cursor mirror: sCursorArea (0=IN_BOX, 2=BOX_TITLE) & sCursorPosition.
+        CA = self.sym.addr("sCursorArea")
+        CP = self.sym.addr("sCursorPosition")
+        self.emu.write_u8(CA, 0)
+        self.emu.write_u8(CP, 0)
+        pc_state = {"a": 0, "item": 0}
 
         def pc_key(e: FakeEmulator, mask: int) -> None:
             cur_b = struct.unpack("<I", e.read_bytes(e.PC_ADDR, 4))[0]
-            if mask & KEY_BITS["R"]:
-                e.write_u32(e.PC_ADDR, (cur_b + 1) % 14)
+            area = e.read_bytes(CA, 1)[0]
+            pos = e.read_bytes(CP, 1)[0]
+            if mask & KEY_BITS["UP"]:
+                if area == 0:
+                    if pos >= 6:
+                        e.write_u8(CP, pos - 6)
+                    else:  # into the BOX TITLE cursor
+                        e.write_u8(CA, 2)
+                        e.write_u8(CP, 0)
+            elif mask & KEY_BITS["DOWN"]:
+                if area == 2:  # BOX TITLE -> grid at index 2
+                    e.write_u8(CA, 0)
+                    e.write_u8(CP, 2)
+                elif area == 0 and pos + 6 < 30:
+                    e.write_u8(CP, pos + 6)
+            elif area == 2 and (mask & KEY_BITS["RIGHT"]):
+                if cur_b < 13:
+                    e.write_u32(e.PC_ADDR, cur_b + 1)
+            elif area == 2 and (mask & KEY_BITS["LEFT"]):
+                if cur_b > 0:
+                    e.write_u32(e.PC_ADDR, cur_b - 1)
+            elif area == 0 and (mask & KEY_BITS["LEFT"]):
+                if pos % 6 != 0:
+                    e.write_u8(CP, pos - 1)
+            elif area == 0 and (mask & KEY_BITS["RIGHT"]):
+                if pos % 6 != 5:
+                    e.write_u8(CP, pos + 1)
             elif mask & KEY_BITS["A"]:
-                pc_a["a"] += 1
-                if pc_a["a"] == 2 and cur_b == 4:  # Box 5 (0-based 4)
-                    e.set_party([m1, pack_gen3_pokemon(25, 20, 50, 50)])
+                pc_state["a"] += 1
+                if pc_state["item"] == 0:
+                    pc_state["item"] = 1  # opened the box-mon action menu
+                elif pc_state["item"] == 1:
+                    pc_state["item"] = 2  # picked WITHDRAW (item 0)
+                    if cur_b == 4 and area == 0 and pos == 1:  # Box 5 slot 2 -> idx 1
+                        e.set_party([m1, pack_gen3_pokemon(25, 20, 50, 50)])
 
         self.emu.on_key_press = pc_key
         pc_res = PCStorageFSM(self.driver).withdraw(box=5, box_slot=2)

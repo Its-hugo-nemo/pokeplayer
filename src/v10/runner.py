@@ -27,6 +27,14 @@ from .skills import (
 from .world import World
 
 _CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")
+# Stale gStringVar4 text the FRLG PC leaves on screen while its menu/box UI is
+# open (diagnosis: live step ~67590 "Which PC should be accessed?" / "Accessed
+# BILL's PC." / "POKeMON Storage System opened." with the storage main menu up).
+_PC_SCREEN_TEXT_RE = re.compile(
+    r"(booted up the pc|which pc should be accessed|accessed .{0,24}'?s pc"
+    r"|storage system opened|continue box operations|exit from the box)",
+    re.IGNORECASE,
+)
 # Goal rotation: at the 30-minute cap the model chooses its own next goal
 # (canonical or custom) from the remaining candidates; there is no fixed order.
 # Maintenance tasks are not dropped and do not consume/progress a goal.
@@ -567,6 +575,35 @@ class EngineV10:
                                    "menu", action_key=f"close:{state.ui_screen}", progress=ok, extra_checkpoint=False)
         # Field locked / dialogue / prompt screens in the overworld.
         if state.ui_screen != "OVERWORLD" or state.field_locked:
+            # A leftover Bill's PC menu/text with no PC skill owning it (e.g.
+            # the swap task failed or was dropped mid-PC): B backs out of the
+            # storage main menu (SEE YA), its yes/no prompts and the box UI.
+            # Mashing A there only re-selected WITHDRAW on a full party.
+            if self.active_skill is None and _PC_SCREEN_TEXT_RE.search(state.dialogue or ""):
+                # B backs out of the storage main menu (SEE YA), the Which-PC
+                # menu (cancel -> TurnOffPC) and yes/no prompts; on a plain
+                # textbox B does nothing, so alternate A (advance text) after a
+                # B that changed nothing.  Never mash A at the 5-entry menu
+                # (its default is WITHDRAW, which fails on a full party).
+                before_pc = (state.ui_screen, state.dialogue or "",
+                             bool(getattr(state, "field_locked", True)))
+                if getattr(self, "_pc_escape_a", False):
+                    self._pc_escape_a = False
+                    _, s2 = self.driver.tap_button("A", max_frames=45)
+                    tag = "A"
+                else:
+                    _, s2 = self.driver.tap_button("B", max_frames=60)
+                    tag = "B"
+                changed_pc = (s2.ui_screen, s2.dialogue or "",
+                              bool(getattr(s2, "field_locked", True))) != before_pc
+                if not changed_pc and tag == "B":
+                    self._pc_escape_a = True
+                if changed_pc:
+                    self._pc_escape_a = False
+                return self._tick_tail(s2, "done" if changed_pc else "running",
+                                       f"PC screen: {tag} -> {s2.ui_screen}", "overworld_screen",
+                                       action_key="pc:escape", progress=changed_pc,
+                                       extra_checkpoint=False)
             is_choice = self._dialogue_is_choice(state.dialogue)
             before = (state.ui_screen, state.dialogue or "")
             key = f"overworld_screen:{state.ui_screen}:{(state.dialogue or '')[:40]}"
@@ -989,12 +1026,16 @@ class EngineV10:
             and self.active_skill is not None
             and getattr(self.active_skill, "name", "") == "shop"
         )
-        # PCStorageFSM owns PC_STORAGE while a PC swap task is active; the
-        # generic close-B handler must not slam the storage UI shut mid-swap.
+        # PCSkill owns the whole Bill's PC interaction while a PC swap task is
+        # active: the intro textboxes, the storage MAIN MENU (WITHDRAW/DEPOSIT/
+        # MOVE/SEE YA), the PC_STORAGE box UI and the exit menus.  The generic
+        # dialogue/prompt handler (A-mash, choice B-escalation, close-B) must
+        # not touch any of those screens mid-swap: in particular the storage
+        # main menu shows stale dialogue and default WITHDRAW, which the
+        # generic handler mashed into a "party is full" loop.
         skip_modal_for_pc = (
             self.active_skill is not None
             and getattr(self.active_skill, "name", "") == "pc"
-            and (state.ui_screen == "PC_STORAGE" or getattr(self.active_skill, "_withdrawn", False))
         )
         if (state.ui_screen != "OVERWORLD" or state.field_locked) and not skip_modal_for_shop and not skip_modal_for_pc:
             if state.ui_screen != "OVERWORLD":

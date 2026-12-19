@@ -1088,59 +1088,270 @@ class ShopFSM:
 
 
 class PCStorageFSM:
-    """RAM-verified 14-box PC Storage FSM supporting deposit, withdraw, and swap."""
+    """Closed-loop Bill's PC storage controls (FRLG), verified live.
+
+    PCSkill has already entered the storage in OPTION_DEPOSIT or
+    OPTION_WITHDRAW, so CB2_PokeStorage is active.  The storage input handler
+    ignores key presses while its init/fade/cursor-move animations run, so the
+    FSM does NOT count presses: it reads the cursor RAM (sCursorArea /
+    sCursorPosition: 0=IN_BOX, 1=IN_PARTY, 2=BOX_TITLE, 3=BUTTONS) and retries
+    each direction until the cursor actually moves, then carries on from where
+    the cursor really is.
+
+    OPTION_DEPOSIT: cursor starts in the PARTY column at slot 0.  Move it to
+    party_slot-1, then A (STORE menu) -> A (pick STORE) -> A (confirm the
+    default box chooser) and wait for the party count to drop in RAM.
+
+    OPTION_WITHDRAW: cursor starts in the box grid at index 0 (row 0 col 0).
+    UP enters the BOX TITLE cursor; LEFT/RIGHT there scroll boxes (default
+    button mode is HELP, so L/R are Help — NOT box scroll).  DOWN re-enters
+    the grid at index 2 (row 0 col 2); walk the grid to box_slot-1 without
+    wrapping, then A opens the 5-item mon menu (0=WITHDRAW, SUMMARY, MARK,
+    RELEASE, CANCEL) with the cursor on WITHDRAW; the next A picks WITHDRAW
+    and the grab/place animation adds the mon to the party (verified by RAM).
+    """
+
+    CURSOR_IN_BOX = 0
+    CURSOR_IN_PARTY = 1
+    CURSOR_BOX_TITLE = 2
+    CURSOR_BUTTONS = 3
 
     def __init__(self, driver: FrameDriver) -> None:
         self.driver = driver
 
-    def _switch_to_box(self, target_box: int) -> MenuResult:
-        st = self.driver.decoder.read_state(read_all_pc_boxes=True)
-        for _ in range(15):
-            if st.current_pc_box == target_box:
-                return MenuResult(True, "OK", f"Aligned to PC Box {target_box}.", st)
-            btn = "R" if st.current_pc_box < target_box else "L"
-            prev_b = st.current_pc_box
-            _, st = self.driver.tap_button(btn, predicate=lambda s, pb=prev_b: s.current_pc_box != pb, max_frames=36)
-        return MenuResult(False, "TIMEOUT", f"Could not navigate to PC Box {target_box}.", st)
+    def _read(self) -> GameStateV2:
+        return self.driver.decoder.read_state()
 
+    def _read_boxes(self) -> GameStateV2:
+        return self.driver.decoder.read_state(read_all_pc_boxes=True)
+
+    def _wait(self, frames: int) -> None:
+        self.driver.wait_until(lambda s: False, max_frames=max(1, int(frames)))
+
+    # ----- raw cursor reads (sCursorArea/sCursorPosition) -----------------
+    def _cursor(self) -> Optional[Tuple[int, int]]:
+        dec = getattr(self.driver, "decoder", None)
+        bus = getattr(dec, "bus", None)
+        syms = getattr(dec, "symbols", None)
+        if bus is None or syms is None:
+            return None
+        try:
+            area = int(bus.read_bytes(syms.addr("sCursorArea"), 1)[0])
+            pos = int(bus.read_bytes(syms.addr("sCursorPosition"), 1)[0])
+            return area, pos
+        except Exception:
+            return None
+
+    def _advance(self, n: int = 1) -> None:
+        adv = getattr(self.driver, "_advance_one_frame", None)
+        for _ in range(max(0, int(n))):
+            if callable(adv):
+                adv()
+
+    def _step_cursor(self, btn: str, max_retries: int = 5) -> Optional[Tuple[int, int]]:
+        """Press one direction until the RAM cursor actually changes.
+
+        Inputs are ignored during the storage fade/init and while a cursor move
+        animation is still running, so a fixed press count is unreliable:
+        we press, poll the cursor, and press the same key again if it did not
+        register yet.  Returns the cursor after it changed (or None if the
+        cursor cannot be read, e.g. a test double without RAM symbols).
+        """
+        for _ in range(max_retries):
+            prev = self._cursor()
+            if prev is None:
+                self.driver.tap_button(btn, max_frames=24)
+                return None
+            self.driver.tap_button(btn, max_frames=20)
+            for _f in range(20):
+                cur = self._cursor()
+                if cur is not None and cur != prev:
+                    return cur
+                self._advance(1)
+            # Press was ignored (transition still running): wait and retry.
+            self._wait(10)
+        return self._cursor()
+
+    def _move_to_area(self, btn: str, area: int, max_retries: int = 8) -> Optional[Tuple[int, int]]:
+        """Press `btn` until the cursor area becomes `area` (or can't read)."""
+        for _ in range(max_retries):
+            cur = self._cursor()
+            if cur is None:
+                self.driver.tap_button(btn, max_frames=24)
+                return None
+            if cur[0] == area:
+                return cur
+            prev = cur
+            self.driver.tap_button(btn, max_frames=20)
+            for _f in range(18):
+                nc = self._cursor()
+                if nc is not None and nc != prev:
+                    cur = nc
+                    break
+                self._advance(1)
+            else:
+                self._wait(10)
+        return self._cursor()
+
+    # ----- deposit -------------------------------------------------------
     def deposit(self, party_slot: int) -> MenuResult:
-        st = self.driver.decoder.read_state(read_all_pc_boxes=True)
+        st = self._read_boxes()
         if st.ui_screen != "PC_STORAGE":
             return MenuResult(False, "FAILED", f"Expected PC_STORAGE, got {st.ui_screen}.", st)
         before_count = len(st.party)
         if before_count <= 1:
             return MenuResult(False, "FAILED", "Refusing to deposit last party Pokemon.", st)
+        if party_slot < 1 or party_slot > before_count:
+            return MenuResult(False, "FAILED", f"Party slot {party_slot} out of range 1..{before_count}.", st)
+        target = party_slot - 1
 
-        # Navigate party column (1..6) and deposit
-        for _ in range(party_slot - 1):
-            _, st = self.driver.tap_button("DOWN", max_frames=18)
-        _, st = self.driver.tap_button("A", max_frames=24)
-        _, st = self.driver.tap_button("A", predicate=lambda s: len(s.party) < before_count, max_frames=60)
+        # OPTION_DEPOSIT: cursor lives in the PARTY column; close the loop on
+        # sCursorPosition until it rests on the wanted party slot.
+        cur = self._cursor()
+        if cur is not None:
+            for _ in range(40):
+                cur = self._cursor()
+                if cur is None:
+                    break
+                area, pos = cur
+                if area == self.CURSOR_IN_PARTY and pos == target:
+                    break
+                if area != self.CURSOR_IN_PARTY:
+                    # Waiting on the fade/init: DOWN enters the party column.
+                    self._move_to_area("DOWN", self.CURSOR_IN_PARTY)
+                    continue
+                btn = "DOWN" if pos < target else "UP"
+                nxt = self._step_cursor(btn)
+                if nxt is None:
+                    break
+            cur = self._cursor()
+            if cur is not None and not (cur[0] == self.CURSOR_IN_PARTY and cur[1] == target):
+                return MenuResult(False, "FAILED",
+                                  f"Storage cursor did not reach party slot {party_slot} (cursor={cur}).", self._read())
+        else:
+            # No RAM symbols (test double): blind move, kept for old fakes.
+            for _ in range(party_slot - 1):
+                self.driver.tap_button("DOWN", max_frames=18)
+
+        # Mosaic settle, then: A opens the 1-item STORE menu, A picks STORE,
+        # A confirms the default box chooser.  Stop the moment RAM shows the
+        # party count dropped so no extra A lands in the storage main UI.
+        self._wait(45)
+        self.driver.tap_button("A", max_frames=24)
+        self._wait(36)
+        self.driver.tap_button("A", max_frames=24)
+        self._wait(44)
+        self.driver.tap_button("A", max_frames=30)
+        ok, st = self.driver.wait_until(lambda s: len(s.party) < before_count, max_frames=360)
         if len(st.party) < before_count:
+            self._wait(55)
+            st = self._read()
             return MenuResult(True, "OK", f"Deposited party slot {party_slot}.", st)
-        return MenuResult(False, "FAILED", "Party count unchanged after deposit attempt.", st)
+        # If an early press was eaten, the box chooser may just need its confirm.
+        self.driver.tap_button("A", max_frames=30)
+        ok, st = self.driver.wait_until(lambda s: len(s.party) < before_count, max_frames=300)
+        if len(st.party) < before_count:
+            self._wait(55)
+            st = self._read()
+            return MenuResult(True, "OK", f"Deposited party slot {party_slot}.", st)
+        return MenuResult(False, "FAILED", "Party count unchanged after deposit attempt.", self._read())
 
+    # ----- withdraw ------------------------------------------------------
     def withdraw(self, box: int, box_slot: int) -> MenuResult:
-        st = self.driver.decoder.read_state(read_all_pc_boxes=True)
+        st = self._read_boxes()
         if st.ui_screen != "PC_STORAGE":
             return MenuResult(False, "FAILED", f"Expected PC_STORAGE, got {st.ui_screen}.", st)
         before_count = len(st.party)
         if before_count >= 6:
             return MenuResult(False, "FAILED", "Party already full (6/6).", st)
 
-        sw = self._switch_to_box(box)
-        if not sw.ok:
-            return sw
-        row, col = divmod(box_slot - 1, 6)
-        for _ in range(row):
-            _, st = self.driver.tap_button("DOWN", max_frames=18)
-        for _ in range(col):
-            _, st = self.driver.tap_button("RIGHT", max_frames=18)
-        _, st = self.driver.tap_button("A", max_frames=24)
-        _, st = self.driver.tap_button("A", predicate=lambda s: len(s.party) > before_count, max_frames=60)
-        if len(st.party) > before_count:
-            return MenuResult(True, "OK", f"Withdrew Box {box} slot {box_slot}.", st)
-        return MenuResult(False, "FAILED", "Party count unchanged after withdraw attempt.", st)
+        # 1) Enter the BOX TITLE cursor (UP from box slot 0) — closed loop.
+        cur = self._move_to_area("UP", self.CURSOR_BOX_TITLE)
+        if cur is not None and cur[0] != self.CURSOR_BOX_TITLE:
+            return MenuResult(False, "FAILED", f"Cursor did not reach BOX TITLE (cursor={cur}).", self._read())
+
+        # 2) Scroll boxes with LEFT/RIGHT while the cursor sits on the BOX TITLE
+        #    (HELP button mode: L/R are Help, never box scroll).
+        st = self._read_boxes()
+        for _ in range(20):
+            cur_box = int(getattr(st, "current_pc_box", 0) or 0)
+            if cur_box == box:
+                break
+            btn = "RIGHT" if cur_box < box else "LEFT"
+            self.driver.tap_button(btn, max_frames=24)
+            self._wait(22)
+            st = self._read_boxes()
+        if int(getattr(st, "current_pc_box", 0) or 0) != box:
+            return MenuResult(False, "TIMEOUT",
+                              f"Could not navigate to PC Box {box} (at {st.current_pc_box}).", st)
+
+        # 3) DOWN re-enters the box grid at index 2 (row 0, col 2).
+        cur = self._move_to_area("DOWN", self.CURSOR_IN_BOX)
+        if cur is not None and cur[0] != self.CURSOR_IN_BOX:
+            return MenuResult(False, "FAILED", f"Cursor did not re-enter the box grid (cursor={cur}).", self._read())
+
+        # 4) Walk the grid to the wanted slot (idx = box_slot - 1) without wrap.
+        idx = max(0, min(29, int(box_slot) - 1))
+        if self._cursor() is not None:
+            reached = False
+            for _ in range(80):
+                cur = self._cursor()
+                if cur is None:
+                    break
+                area, pos = cur
+                if area != self.CURSOR_IN_BOX:
+                    cur = self._move_to_area("DOWN", self.CURSOR_IN_BOX)
+                    if cur is None:
+                        break
+                    continue
+                if pos == idx:
+                    reached = True
+                    break
+                pr, pc = divmod(int(pos), 6)
+                tr, tc = divmod(idx, 6)
+                if pc != tc:
+                    btn = "RIGHT" if tc > pc else "LEFT"
+                else:
+                    btn = "DOWN" if tr > pr else "UP"
+                nxt = self._step_cursor(btn)
+                if nxt is None:
+                    break
+            if not reached:
+                return MenuResult(False, "FAILED",
+                                  f"Storage cursor did not reach box slot {box_slot} (cursor={self._cursor()}).",
+                                  self._read())
+        else:
+            # No RAM symbols: blind path from the documented start position.
+            row, col = divmod(idx, 6)
+            for _ in range(abs(col - 2)):
+                self.driver.tap_button("RIGHT" if col > 2 else "LEFT", max_frames=18)
+            for _ in range(row):
+                self.driver.tap_button("DOWN", max_frames=18)
+
+        # 5) A opens the 5-item mon menu (cursor on WITHDRAW = item 0), the next
+        #    A picks WITHDRAW -> grab/party/place animation moves the mon into
+        #    the party.  NOTE: gPlayerPartyCount is NOT refreshed during the
+        #    storage session (FRLG only recalculates it when the box UI exits),
+        #    so the live verification is the box slot becoming empty in RAM.
+        #    The animation ignores input, so never send extra A presses after
+        #    the pick except one retry when the first pair was eaten by the
+        #    mon-display mosaic.
+        idx = max(0, min(29, int(box_slot) - 1))
+        self._wait(55)
+        for _attempt in range(4):
+            self.driver.tap_button("A", max_frames=24)   # open mon action menu
+            self._wait(35)
+            self.driver.tap_button("A", max_frames=24)   # pick WITHDRAW (item 0)
+            for _poll in range(14):
+                self._wait(26)
+                stp = self._read_boxes()
+                mons = (stp.pc_boxes or {}).get(box) or []
+                still = any(int(getattr(m, "slot", 0) or 0) == int(box_slot) for m in mons)
+                if not still or len(stp.party) > before_count:
+                    self._wait(65)                       # let place/hide animation finish
+                    st2 = self._read_boxes()
+                    return MenuResult(True, "OK", f"Withdrew Box {box} slot {box_slot}.", st2)
+        return MenuResult(False, "FAILED", "Withdraw did not clear the box slot.", self._read())
 
 
 _BATTLE_ACTION_SCREENS = ("BATTLE_ACTION", "BATTLE_MOVE", "BATTLE_TARGET")

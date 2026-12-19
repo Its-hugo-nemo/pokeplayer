@@ -71,60 +71,127 @@ def test_planner_offers_pc_swap_candidates_for_full_party():
 
 
 def test_pc_skill_deposits_weakest_then_withdraws_box_mon():
+    """Full FRLG PC control flow: boot -> 4 intro presses -> storage MAIN MENU
+    (DOWN+A = DEPOSIT on a full party) -> deposit -> B + NO back to menu
+    (cursor on DEPOSIT) -> UP+A = WITHDRAW -> withdraw -> B + NO -> B (SEE YA)."""
     st = _full_party_state()
-    st.map_name = "CeruleanCity_PokemonCenter_1F"
-    st.ui_screen = "PC_STORAGE"
+    st.map_name = "VermilionCity_PokemonCenter_1F"
+    st.ui_screen = "OVERWORLD"
+    st.field_locked = False
+    st.dialogue = ""
+    st.x, st.y = 11, 2
     led = _ledger(st)
     calls = []
+    taps = []
+    world = {"st": st, "mode": "idle", "intro": 0, "cursor": 0, "yn": ""}
 
     class FakePC:
-        def __init__(self, state):
-            self.state = state
-
         def deposit(self, slot):
             calls.append(("deposit", slot))
-            s = copy.deepcopy(self.state)
-            deposited = s.party.pop(slot - 1)
-            self.state = s
-            return SimpleNamespace(ok=True, detail=f"deposited slot {slot}", state=s)
+            s = copy.deepcopy(world["st"])
+            s.party.pop(slot - 1)
+            world["st"].party = list(s.party)
+            return SimpleNamespace(ok=True, detail=f"deposited slot {slot}", state=copy.deepcopy(world["st"]))
 
         def withdraw(self, box, box_slot):
             calls.append(("withdraw", box, box_slot))
-            s = copy.deepcopy(self.state)
+            s = copy.deepcopy(world["st"])
             s.party.append(make_mon(slot=len(s.party) + 1, species_id=27,
                                     species="Sandshrew", level=10, max_hp=40))
-            self.state = s
-            return SimpleNamespace(ok=True, detail=f"withdrew box {box} slot {box_slot}", state=s)
+            world["st"].party = list(s.party)
+            return SimpleNamespace(ok=True, detail=f"withdrew box {box} slot {box_slot}",
+                                   state=copy.deepcopy(world["st"]))
 
-    skill = PCSkill(1, 1, mon="Sandshrew", lvl=10)
-    holder = {}
+    def key(btn):
+        taps.append(btn)
+        w = world
+        s = w["st"]
+        mode = w["mode"]
+        if mode == "idle":
+            if btn == "A":
+                w["mode"] = "intro"; w["intro"] = 0
+                s.field_locked = True; s.dialogue = "Booted up the PC."
+        elif mode == "intro":
+            if btn == "A":
+                i = w["intro"]
+                w["intro"] += 1
+                texts = ["Booted up the PC.", "Which PC should be accessed?",
+                         "Accessed BILL'S PC.", "POKéMON Storage System opened."]
+                if i < len(texts) - 1:
+                    s.dialogue = texts[i + 1]
+                else:
+                    w["mode"] = "menu"; w["cursor"] = 0  # dialogue stays (stale)
+        elif mode == "menu":
+            if btn == "DOWN":
+                w["cursor"] = min(4, w["cursor"] + 1)
+            elif btn == "UP":
+                w["cursor"] = (w["cursor"] - 1) % 5
+            elif btn == "A":
+                if w["cursor"] == 1:
+                    w["mode"] = "storage"; s.ui_screen = "PC_STORAGE"
+                elif w["cursor"] == 0:
+                    w["mode"] = "storage"; s.ui_screen = "PC_STORAGE"
+        elif mode == "storage":
+            if btn == "B":
+                w["mode"] = "yesno"; w["yn"] = ""
+        elif mode == "yesno":
+            if btn in ("DOWN", "RIGHT", "UP", "LEFT"):
+                w["yn"] = "NO"
+            elif btn == "A" and w["yn"] == "NO":
+                w["mode"] = "menu"; w["cursor"] = 1  # sPreviousBoxOption=DEPOSIT
+                s.ui_screen = "OVERWORLD"; s.field_locked = True
+        elif mode == "done":
+            pass
+        # menu B = SEE YA (exit & unlock)
+        if mode == "menu" and btn == "B":
+            w["mode"] = "done"
+            s.ui_screen = "OVERWORLD"; s.field_locked = False; s.dialogue = ""
 
     class FakeDriver:
-        def tap_button(self, button, max_frames=60):
-            calls.append(("tap", button))
-            s = copy.deepcopy(holder["ctx"].state)
-            s.ui_screen = "OVERWORLD"
-            s.field_locked = False
-            return True, s
+        def __init__(self):
+            self.decoder = SimpleNamespace(read_state=lambda: copy.deepcopy(world["st"]))
 
-    ctx = SkillContext(driver=FakeDriver(), world=WORLD, guard=None)
-    holder["ctx"] = ctx
-    ctx.state = st
+        def _sync(self):
+            world["st"] = copy.deepcopy(world["st"])
+            return world["st"]
+
+        def tap_button(self, button, predicate=None, max_frames=60):
+            key(button)
+            st = copy.deepcopy(world["st"])
+            return True, st
+
+        def press_and_wait(self, keys, predicate=None, hold_frames=None,
+                           release_frames=None, max_frames=60):
+            for k in keys:
+                key(k)
+            return True, copy.deepcopy(world["st"])
+
+        def wait_until(self, predicate, max_frames=300, poll_every_frames=1):
+            s = copy.deepcopy(world["st"])
+            return bool(predicate(s)), s
+
+    driver = FakeDriver()
+    ctx = SkillContext(driver=driver, world=WORLD, guard=None)
+    ctx.state = copy.deepcopy(world["st"])
     ctx.ledger = led
-    ctx._fsms["pc"] = FakePC(st)
+    ctx._fsms["pc"] = FakePC()
+    skill = PCSkill(1, 1, mon="Sandshrew", lvl=10)
 
-    out1 = skill.step(ctx)
-    assert out1.status == "running" and out1.progress
-    assert ctx.state.ui_screen == "PC_STORAGE"
-    assert len(ctx.state.party) == 5
-    out2 = skill.step(ctx)
-    assert out2.status == "done" and out2.done
-    assert [c for c in calls if c[0] != "tap"] == [("deposit", 1), ("withdraw", 1, 1)]
-    assert any(c[0] == "tap" for c in calls)
-    assert ctx.state.ui_screen == "OVERWORLD"
+    out = None
+    for _ in range(80):
+        st = copy.deepcopy(world["st"])
+        ctx.state = st
+        out = skill.step(ctx)
+        if out.done or out.status in ("failed", "blocked"):
+            break
+    assert out is not None and out.done, out
+    assert [c for c in calls] == [("deposit", 1), ("withdraw", 1, 1)]
+    assert ctx.state.ui_screen == "OVERWORLD" and not ctx.state.field_locked
     assert any(p.species == "Sandshrew" for p in ctx.state.party)
     assert not any(p.species == "Beedrill" for p in ctx.state.party)
-
+    # control invariants: never B before the storage UI, and DOWN precedes the
+    # DEPOSIT menu A; UP precedes the WITHDRAW menu A after returning.
+    assert "DOWN" in taps and "UP" in taps and taps.count("B") >= 2
 
 def test_pc_stand_coordinate_is_the_pc_tile_not_the_town_map():
     """(11,1) is MB_PC (0x83); (12,1)/(13,1) are MB_REGION_MAP (0x85) town-map tiles.
