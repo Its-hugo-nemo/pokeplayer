@@ -277,6 +277,15 @@ class ProgressLedger:
                 "progress": f"{len(owned_req)}/{len(required)} single-cart obtainable species owned",
                 "missing_count": len(required - self.owned_species),
             },
+            "even_party": {
+                "done": (len(self.party_levels) < 2
+                         or (max(self.party_levels) - min(self.party_levels)) <= 2),
+                "progress": (
+                    f"party levels {min(self.party_levels)}..{max(self.party_levels)} "
+                    f"(spread {max(self.party_levels) - min(self.party_levels)})"
+                    if self.party_levels else "no party levels"
+                ),
+            },
             "shiny": {
                 "done": bool(self.shiny_owned),
                 "progress": f"shiny owned={self.shiny_owned}, shiny encounters={self.shiny_encounters}",

@@ -1054,9 +1054,12 @@ class TrainSkill:
     name = "train"
     max_steps_budget = 1500
 
-    def __init__(self, level_target: int, evolve_for: int = 0) -> None:
+    def __init__(self, level_target: int, evolve_for: int = 0,
+                 even: bool = False, spread: int = 2) -> None:
         self.level_target = int(level_target)
         self.evolve_for = int(evolve_for)
+        self.even = bool(even)
+        self.spread = max(0, int(spread))
         self._nav: Optional[NavigateSkill] = None
         self._train_map: Optional[str] = None
         self._grass_ticks = 0
@@ -1084,6 +1087,68 @@ class TrainSkill:
         self._train_map = cands[0][1]
         return self._train_map
 
+    @staticmethod
+    def _enc_max_level(m: Any) -> int:
+        lv = [int(e.get("max_level", 0) or 0) for e in (getattr(m, "encounters", []) or [])]
+        return max(lv) if lv else 0
+
+    def _pick_even_map(self, ctx: SkillContext, trainee_level: int) -> Optional[str]:
+        """Pick the nearest reachable grass map whose wild levels fit the trainee.
+
+        Even-party training puts the weakest healthy mon in the lead, so battles
+        must be winnable and still give useful EXP: prefer wild max level close to
+        (at most) the trainee's level, stay on a map that is still in band, and
+        only fall back to stronger grass when nothing safer is reachable.
+        """
+        st = ctx.state
+        assert st is not None
+        world = ctx.world
+        cur = world.map(st.map_name)
+        if (cur is not None and world.encounter_tiles(st.map_name) and cur.encounters):
+            cur_max = self._enc_max_level(cur)
+            if trainee_level - 2 <= cur_max <= trainee_level + 1:
+                self._train_map = st.map_name
+                return self._train_map
+        visited = set(ctx.ledger.visited_maps) if ctx.ledger is not None else set()
+        good: List[Tuple[int, int, int, str]] = []
+        safe: List[Tuple[int, int, int, str]] = []
+        mild: List[Tuple[int, int, int, str]] = []
+        rough: List[Tuple[int, int, int, str]] = []
+        for name, m in world.maps.items():
+            if not world.encounter_tiles(name) or not m.encounters:
+                continue
+            emax = self._enc_max_level(m)
+            if name != st.map_name:
+                route = world.find_map_route(st.map_name, name)
+                if route is None:
+                    continue
+                dist = len(route)
+            else:
+                dist = 0
+            vis_pen = 0 if (not visited or name in visited) else 1
+            row = (vis_pen, dist, emax, name)
+            if emax <= trainee_level:
+                if emax >= trainee_level - 2:
+                    good.append(row)
+                else:
+                    safe.append(row)
+            elif emax <= trainee_level + 2:
+                mild.append(row)
+            else:
+                rough.append(row)
+        pool = good or safe or mild
+        if pool:
+            pick = min(pool, key=lambda r: (r[0], r[1], abs(r[2] - trainee_level), r[3]))
+        else:
+            # Nothing level-appropriate is reachable: take the weakest reachable
+            # grass so the trainee still makes progress instead of failing.
+            rough.sort(key=lambda r: (r[2], r[1], r[3]))
+            if not rough:
+                return None
+            pick = rough[0]
+        self._train_map = pick[3]
+        return self._train_map
+
     def step(self, ctx: SkillContext) -> SkillOutcome:
         """Advance training; postcondition: party EXP/level rises or the active battle takes over the step."""
         st = ctx.state
@@ -1098,10 +1163,45 @@ class TrainSkill:
         if self.evolve_for and ctx.ledger is not None and self.evolve_for in ctx.ledger.owned_species:
             return SkillOutcome("done", f"evolved/obtained {self.evolve_for}", "train:evolve", progress=True, done=True)
         levels = [int(p.level) for p in st.party if not getattr(p, "is_egg", False)]
-        if not self.evolve_for and levels and max(levels) >= self.level_target:
+        trainee_level: Optional[int] = None
+        if self.even:
+            if len(levels) < 2:
+                return SkillOutcome("done", "single-mon party: nothing to even out", "train:even",
+                                    progress=True, done=True)
+            hi, lo = max(levels), min(levels)
+            if hi - lo <= self.spread:
+                return SkillOutcome(
+                    "done",
+                    f"party levels even ({lo}..{hi}, spread {hi - lo} <= {self.spread})",
+                    "train:even", progress=True, done=True,
+                )
+            healthy = [p for p in st.party if not getattr(p, "is_egg", False) and int(p.hp) > 0]
+            if not healthy:
+                return SkillOutcome("blocked", "all party members fainted", "train:even:fainted",
+                                    reason="party_fainted", required_state="heal")
+            weak = min(healthy, key=lambda p: (int(p.level), int(p.slot)))
+            trainee_level = int(weak.level)
+            lead = st.party[0] if st.party else None
+            if lead is None or int(getattr(lead, "pid", -1)) != int(getattr(weak, "pid", -2)):
+                # Put the weakest healthy member in front so wild battles give it the EXP.
+                try:
+                    res = ctx.fsm("party").swap_party_lead(int(weak.slot))
+                except Exception as exc:
+                    return SkillOutcome("failed", f"lead swap error: {type(exc).__name__}: {exc}",
+                                        "train:even:swap")
+                ctx.state = res.state
+                if getattr(res, "ok", False):
+                    return SkillOutcome("running", f"lead swap: {weak.species} L{weak.level} -> lead",
+                                        f"train:even:swap:{int(weak.slot)}", progress=True, state=res.state)
+                return SkillOutcome("running", f"lead swap not confirmed: {res.detail}",
+                                    f"train:even:swap:{int(weak.slot)}", state=res.state)
+        if not self.even and not self.evolve_for and levels and max(levels) >= self.level_target:
             return SkillOutcome("done", f"max party level {max(levels)} >= {self.level_target}", "train:level",
                                 progress=True, done=True)
-        tmap = self._pick_map(ctx)
+        if self.even and trainee_level is not None:
+            tmap = self._pick_even_map(ctx, trainee_level)
+        else:
+            tmap = self._pick_map(ctx)
         if not tmap:
             return SkillOutcome("failed", "no reachable wild-grass map", "train:nomap")
         if st.map_name != tmap:
@@ -1278,7 +1378,9 @@ def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLe
     if task.kind == "explore":
         return ExploreSkill(str(p["map"]))
     if task.kind == "train":
-        return TrainSkill(int(p.get("level_target", 1)), int(p.get("evolve_for", 0) or 0))
+        return TrainSkill(int(p.get("level_target", 1)), int(p.get("evolve_for", 0) or 0),
+                          even=bool(int(p.get("even", 0) or 0)),
+                          spread=int(p.get("spread", 2) or 2))
     if task.kind == "catch":
         return CatchSkill(str(p.get("map", "") or ""), int(p.get("species_id", 0) or 0))
     if task.kind == "restock":

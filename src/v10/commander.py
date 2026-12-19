@@ -24,7 +24,7 @@ try:
 except Exception:  # pragma: no cover - keeps the module importable in isolation
     GOAL_IDS = (
         "explore_world", "beat_major_trainers", "all_gym_badges",
-        "beat_elite_four", "complete_pokedex", "shiny",
+        "beat_elite_four", "complete_pokedex", "even_party", "shiny",
     )
 
 ROLE = "commander"
@@ -61,6 +61,10 @@ COMMANDER_SYSTEM_PROMPT = (
     "Party facts: a caught POKéMON with a full 6-mon party is sent automatically to Bill's PC, so a "
     "full party NEVER blocks catching. Order catch freely with a full party; releasing a party "
     "member is optional, not a prerequisite.\n"
+    "When the plan goal_focus is even_party, keep choosing the `train(even=1,spread=2)` candidate "
+    "until the party levels are within 2 of each other: it puts the weakest healthy member first "
+    "and levels it in fitting wild grass. Do not challenge gyms or other fights until levels are "
+    "even; catching new low-level members is fine but then keep evening them out.\n"
     "Facts are read-only; never try to store facts or control/loop/blocked-route talk (avoid "
     "words like loop, stuck, blocked path, do not go, never try). Use {} if no valid memory "
     "change is needed. Learn only from the outcomes shown.\n"

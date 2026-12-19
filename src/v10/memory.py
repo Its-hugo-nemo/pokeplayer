@@ -33,6 +33,7 @@ GOAL_IDS: Tuple[str, ...] = (
     "all_gym_badges",
     "beat_elite_four",
     "complete_pokedex",
+    "even_party",
     "shiny",
 )
 
