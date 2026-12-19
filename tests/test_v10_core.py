@@ -310,6 +310,46 @@ def test_battle_policy_forced_switch_and_catch_and_potion_and_no_pp():
     assert action["tool"] == "battle_switch" and action["slot"] == 2
 
 
+def test_battle_policy_chips_catch_target_before_throwing():
+    # Full-HP target with a safe chip move: chip first, do not throw.
+    st = make_battle_state(battle_type="WILD", enemy_hp_pct=100,
+                           poke_balls=[(4, "Poke Ball", 5)])
+    adv = {"active_moves": [
+        {"slot": 1, "move": "Water Gun", "pp": "20/25", "category": "special",
+         "dmg_pct_band": "30-35%", "eff": "1x", "acc": 100, "safe_catch_chip": True},
+        {"slot": 2, "move": "Tackle", "pp": "20/25", "category": "physical",
+         "dmg_pct_band": "10-15%", "eff": "1x", "acc": 100, "safe_catch_chip": True},
+    ]}
+    action, reason = choose_battle_action(st, adv, intent="catch")
+    assert action == {"tool": "battle_move", "slot": 1}, reason
+
+    # Above threshold with no advisor chip tag, but a band that cannot KO: chip.
+    st = make_battle_state(battle_type="WILD", enemy_hp_pct=80,
+                           poke_balls=[(4, "Poke Ball", 5)])
+    adv = {"active_moves": [
+        {"slot": 3, "move": "Bubble", "pp": "20/25", "category": "special",
+         "dmg_pct_band": "25-30%", "eff": "1x", "acc": 100},
+    ]}
+    action, reason = choose_battle_action(st, adv, intent="catch")
+    assert action == {"tool": "battle_move", "slot": 3}, reason
+
+    # Every move risks a KO: throw now instead of killing the catch.
+    st = make_battle_state(battle_type="WILD", enemy_hp_pct=100,
+                           poke_balls=[(4, "Poke Ball", 5)])
+    adv = {"active_moves": [
+        {"slot": 1, "move": "Hydro Pump", "pp": "5/5", "category": "special",
+         "dmg_pct_band": "90-110%", "eff": "1x", "acc": 100, "ko": "CERTAIN_OHKO"},
+    ]}
+    action, reason = choose_battle_action(st, adv, intent="catch")
+    assert action == {"tool": "battle_catch", "ball_item_id": 4}, reason
+
+    # Inside the catch window: throw immediately.
+    st = make_battle_state(battle_type="WILD", enemy_hp_pct=30,
+                           poke_balls=[(4, "Poke Ball", 5)])
+    action, reason = choose_battle_action(st, adv, intent="catch")
+    assert action == {"tool": "battle_catch", "ball_item_id": 4}, reason
+
+
 def test_party_needs_healing_detects_fainted_or_low_hp_or_status():
     assert party_needs_healing(make_state(party=[make_mon(hp=0)]))
     assert party_needs_healing(make_state(party=[make_mon(hp=10, max_hp=68)]))

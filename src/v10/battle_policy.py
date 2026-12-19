@@ -14,6 +14,10 @@ from .ledger import is_shiny
 
 HEAL_ITEM_NAMES = ("Potion", "Super Potion", "Hyper Potion", "Full Restore", "Fresh Water", "Soda Pop", "Lemonade")
 
+# Throw a ball only at or below this enemy HP percent.  Above it the policy
+# chips first: a Gen 3 Poke Ball at full HP is a near-guaranteed waste.
+CATCH_HP_THRESHOLD_PCT = 35.0
+
 
 def _band_mid(text: Any) -> float:
     try:
@@ -22,6 +26,15 @@ def _band_mid(text: Any) -> float:
         if hi:
             return (float(lo) + float(hi)) / 2.0
         return float(lo)
+    except Exception:
+        return 0.0
+
+
+def _band_max(text: Any) -> float:
+    try:
+        s = str(text).replace("%", "").strip()
+        lo, _, hi = s.partition("-")
+        return float(hi) if hi else float(lo)
     except Exception:
         return 0.0
 
@@ -235,15 +248,32 @@ def choose_battle_action(
     own_slot = active.slot
 
     # 1. Catch decision: explicit catch intent, shiny seen, or recruit policy target.
+    #    Unless the target is shiny, chip it into the catch window first: throwing
+    #    at full/near-full HP burns balls for a much lower catch rate.
     if wild and enemy is not None and (intent == "catch" or enemy_shiny):
         ball = _ball_id(state)
         if ball is not None:
-            if intent == "catch" or enemy_shiny or enemy.hp_pct <= 35:
+            enemy_hp = float(getattr(enemy, "hp_pct", 100) or 100)
+            if enemy_shiny or enemy_hp <= CATCH_HP_THRESHOLD_PCT:
                 return {"tool": "battle_catch", "ball_item_id": ball}, "throw ball at catch target"
+            # Prefer the advisor's safe chip moves; fall back to any damaging
+            # move whose worst-case band cannot KO the target.
             chip = [m for m in _move_entries(adv) if m.get("safe_catch_chip")]
-            if not chip and _best_damaging(adv) is not None:
-                # Nothing safe to chip with: throwing now beats a KO.
-                return {"tool": "battle_catch", "ball_item_id": ball}, "no safe chip: throw ball now"
+            if not chip:
+                chip = [m for m in _move_entries(adv)
+                        if str(m.get("category", "")) != "status"
+                        and m.get("ko") not in ("CERTAIN_OHKO", "POSSIBLE_OHKO")
+                        and 0.0 < _band_max(m.get("dmg_pct_band", "")) < enemy_hp]
+            if chip:
+                best_chip = max(
+                    chip,
+                    key=lambda m: _band_mid(m.get("dmg_pct_band", ""))
+                    * max(0.05, float(m.get("acc", 100) or 100) / 100.0),
+                )
+                return {"tool": "battle_move", "slot": int(best_chip["slot"])}, \
+                    f"chip {best_chip.get('move', 'move')} to catch window (enemy {enemy_hp:g}%)"
+            # Nothing that can chip without a KO: throwing now beats a KO.
+            return {"tool": "battle_catch", "ball_item_id": ball}, "no safe chip: throw ball now"
 
     # 2. Flee from wild battles when the task says flee.
     if wild and intent == "flee" and allow_run:
