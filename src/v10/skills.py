@@ -685,7 +685,6 @@ class BattleSkill:
         # takes a hit, stays alive (Cmd_getexp skips HP==0 participants), and is
         # already in gSentPokesToOpponent -> it earns half the battle's EXP.
         if (screen == "BATTLE_ACTION" and not self._lead_split_done
-                and not self.trainee_slot
                 and self.turns == 0 and self.switches == 0 and intent != "flee"
                 and active is not None and int(getattr(active, "hp", 0) or 0) > 0):
             strong = None
@@ -1264,57 +1263,40 @@ class TrainSkill:
         return max(lv) if lv else 0
 
     def _pick_even_map(self, ctx: SkillContext, trainee_level: int) -> Optional[str]:
-        """Pick a reachable grass map whose wilds are low enough for the trainee.
+        """Pick the current grass map for swap training; else nearest grass map.
 
-        The trainee is the lowest-level healthy party member.  Never stand on a
-        higher-level grass map (Route4 max 12 for a L5 Weedle): pick safe maps
-        with land wild max <= trainee_level (highest safe level, then visited,
-        nearest).  If no safe map is reachable yet, fall back only to the
-        reachable map with the LOWEST wild max (e.g. Route2 max 5 for a L3),
-        never the current higher-level field; return None if none is reachable.
+        Swap training (lead lowest-level mon, first-action switch to the strong
+        carry for shared EXP) does not require low wild levels: the trainee
+        switches out before taking a hit.  The operator belayed the return to
+        Route1/Route2 and asked to proceed with swap training, so stay on the
+        current encounter map; only navigate to the nearest reachable grass map
+        when the current map has none.
         """
         st = ctx.state
         assert st is not None
         world = ctx.world
-        visited = set(ctx.ledger.visited_maps) if ctx.ledger is not None else set()
-        rows: List[Tuple[int, int, int, int, str]] = []  # vis_pen, dist, emax, -emax, name
-        cur_max = 0
         cur = world.map(st.map_name)
         if (cur is not None and world.encounter_tiles(st.map_name) and cur.encounters):
-            cur_max = self._enc_max_level(cur)
-            if cur_max <= trainee_level:
-                self._train_map = st.map_name
-                return self._train_map
+            self._train_map = st.map_name
+            return self._train_map
+        visited = set(ctx.ledger.visited_maps) if ctx.ledger is not None else set()
+        rows: List[Tuple[int, int, int, str]] = []
         for name, m in world.maps.items():
             if name == st.map_name:
                 continue
             if not world.encounter_tiles(name) or not m.encounters:
                 continue
-            emax = self._enc_max_level(m)
-            if emax <= 0:
-                continue
             route = world.find_map_route(st.map_name, name)
             if route is None:
                 continue
-            vis_pen = 0 if (not visited or name in visited) else 1
-            rows.append((vis_pen, len(route), emax, -emax, name))
-        reachable: List[Tuple[int, int, int, int, str]] = []
-        for row in rows:
-            if self._map_reachable(ctx, st, row[4]):
-                reachable.append(row)
-        if not reachable:
-            return None
-        safe = [r for r in reachable if r[2] <= trainee_level]
-        if safe:
-            # nearest safe map (visited first), preferring the closest-to-level
-            # wild max so the trainee still gets useful EXP
-            chosen = min(safe, key=lambda r: (r[0], r[1], abs(r[2] - trainee_level), r[4]))
-        else:
-            # lowest wild level available (Route1/Route2 max 5 for a L3), not a
-            # higher-level current field
-            chosen = min(reachable, key=lambda r: (r[2], r[0], r[1], r[4]))
-        self._train_map = chosen[4]
-        return self._train_map
+            rows.append((0 if (not visited or name in visited) else 1, len(route), 0, name))
+        rows.sort()
+        for vis_pen, dist, _z, name in rows[:40]:
+            if not self._map_reachable(ctx, st, name):
+                continue
+            self._train_map = name
+            return self._train_map
+        return None
 
     def _map_reachable(self, ctx: SkillContext, st: "GameStateV2", name: str) -> bool:
         """Simulate the whole region route from (st.x, st.y) and confirm every hop is walkable.
@@ -1432,16 +1414,8 @@ class TrainSkill:
             weak = min(healthy, key=lambda p: (int(p.level), int(p.slot)))
             trainee_level = int(weak.level)
             weak_slot = int(weak.slot)
-            # Pick the low-level training map and travel there BEFORE swapping
-            # the weak trainee into the lead; otherwise the weak mon leads
-            # through high-level Route5/Route6/Diglett transit battles.
-            tmap = self._pick_even_map(ctx, trainee_level)
-            if not tmap:
-                return SkillOutcome("failed", f"no grass map low enough for L{trainee_level}", "train:nomap")
-            if st.map_name != tmap:
-                if self._nav is None or self._nav.target_map != tmap:
-                    self._nav = NavigateSkill(tmap)
-                return self._nav.step(ctx)
+            # Swap training: put the weakest healthy member in the lead so the
+            # first-action split shares EXP with the strongest carry.
             if weak_slot != 1 and not self._lead_swap_failed:
                 party_fsm = ctx.fsm("party")
                 swap = getattr(party_fsm, "swap_party_lead", None)

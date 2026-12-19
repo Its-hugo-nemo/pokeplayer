@@ -63,32 +63,20 @@ def test_even_train_done_when_spread_within_two():
     assert "even" in out.detail
 
 
-def test_even_train_travels_to_low_map_before_swapping_weakest_lead():
-    # Lowest healthy member (Jigglypuff L3) is the trainee, but the skill must
-    # first travel to a grass map low enough for that level; only on arrival is
-    # the weak mon swapped into the lead (so it does not lead transit battles).
-    party = _party()
-    party[4].level = 5           # tie lowest at 5 so Route2 (wild max 5) is safe
-    party[5].level = 5
-    st = make_state(map_name="CeruleanCity", party=party)
+def test_even_train_swaps_weakest_into_lead_for_swap_training():
+    # Swap training: lowest healthy member (Jigglypuff L3) swaps into lead,
+    # then the preferred map is the current grass map when one exists.
+    st = make_state(map_name="CeruleanCity", party=_party())
     ctx = _ctx(st)
     skill = TrainSkill(1, even=True, spread=2)
     out = skill.step(ctx)
     assert out.status == "running"
-    assert ctx._fsms["party"].calls == []      # not yet at the low-level grass
-    target = skill._pick_even_map(ctx, 5)
-    assert target == "Route2", target
-    assert TrainSkill._enc_max_level(WORLD.maps[target]) <= 5
-    st.map_name = target
-    st.x, st.y = 3, 3
+    assert ctx._fsms["party"].calls == [6]      # Jigglypuff L3 was in slot 6
+    assert st.party[0].species == "Jigglypuff"
     out2 = skill.step(ctx)
     assert out2.status == "running"
-    assert ctx._fsms["party"].calls == [4]      # lowest-slot L5 Weedle swapped in
-    assert st.party[0].species == "Weedle"
-    out3 = skill.step(ctx)
-    assert out3.status == "running"
-    assert ctx._fsms["party"].calls == [4]      # already lead: no second swap
-    assert skill._train_map == target
+    assert ctx._fsms["party"].calls == [6]      # already lead: no second swap
+    assert skill._train_map is not None
     assert skill._map_reachable(ctx, st, skill._train_map)
 
 
@@ -105,18 +93,19 @@ def test_even_trainee_slot_is_weakest_healthy_member():
     assert eng._even_trainee_slot(st) == 0
 
 
-def test_even_train_picks_level_appropriate_grass():
-    st = make_state(map_name="PewterCity", x=16, y=16, party=_party())
+def test_even_swap_training_stays_on_current_grass_map():
+    st = make_state(map_name="Route4", x=84, y=17, party=_party())
     ctx = _ctx(st)
     skill = TrainSkill(1, even=True, spread=2)
-    m3 = skill._pick_even_map(ctx, 3)
-    assert m3 is not None
-    em3 = TrainSkill._enc_max_level(WORLD.maps[m3])
-    assert em3 <= 5, (m3, em3)  # Route2 grass fits a L3 trainee
-    skill._train_map = None
-    m10 = skill._pick_even_map(ctx, 10)
-    em10 = TrainSkill._enc_max_level(WORLD.maps[m10])
-    assert 8 <= em10 <= 11, (m10, em10)
+    m = skill._pick_even_map(ctx, 3)
+    assert m == "Route4", m
+    # When the current map has no encounter grass, pick the nearest reachable
+    # grass map instead (never requires low wild levels for swap training).
+    st2 = make_state(map_name="PewterCity", x=16, y=16, party=_party())
+    ctx2 = _ctx(st2)
+    m2 = TrainSkill(1, even=True, spread=2)._pick_even_map(ctx2, 3)
+    assert m2 is not None and TrainSkill._enc_max_level(WORLD.maps[m2]) > 0
+    assert TrainSkill(1, even=True, spread=2)._map_reachable(ctx2, st2, m2)
 
 
 def test_runner_offers_bill_quest_instead_of_even_before_ticket():
@@ -169,17 +158,14 @@ def test_even_candidate_offered_first_for_any_focus_and_not_when_hurt():
     assert cands3 and cands3[0].kind == "heal"
 
 
-def test_even_map_picks_route2_for_level5_from_route4_east_loop():
-    # Route4's east pocket is an SCC separate from MtMoon's warp region; a
-    # valid route to the low-level west now loops Cerulean -> Route5 -> Route6
-    # -> Vermilion -> Route11 -> Diglett's Cave -> Route2 (after Bill's ticket
-    # opens Route5).  Route4 itself (wild max 12) is too high for a L5 trainee.
+def test_even_swap_training_stays_current_map_not_route2_loop():
+    # Operator belayed the return to Route1/Route2; with swap training the
+    # current Route4 east grass is the map (no long low-level loop travel).
     st = make_state(map_name="Route4", x=84, y=17, party=_party())
     ctx = _ctx(st)
     skill = TrainSkill(1, even=True, spread=2)
     pick = skill._pick_even_map(ctx, 5)
-    assert pick == "Route2", pick
-    assert TrainSkill._enc_max_level(WORLD.maps[pick]) <= 5
+    assert pick == "Route4", pick
     assert skill._map_reachable(ctx, st, pick)
 
 
@@ -221,9 +207,9 @@ def test_battle_first_action_switches_weak_lead_to_strongest_partner():
     out = skill.step(ctx)
     assert ctx._fsms["battle"].switches == [2]
     assert "lead split" in out.detail and "battle_switch" in out.detail
-    # Even-party training (trainee_slot set) must NOT switch to the carry and
-    # share EXP: only the lowest-level trainee is being trained.
+    # Even swap training sets trainee_slot; it still splits the weak lead to
+    # the strongest carry on the first action so both share the wild EXP.
     skill2 = BattleSkill(trainee_slot=1)
     out2 = skill2.step(ctx)
-    assert "lead split" not in out2.detail, out2.detail
-    assert skill2._lead_split_done is False
+    assert "lead split" in out2.detail and "battle_switch" in out2.detail
+    assert skill2._lead_split_done is True
