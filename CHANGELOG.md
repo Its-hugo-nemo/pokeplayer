@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed (V10 catch window — chip before throwing)
+- **`src/v10/battle_policy.py`**: `intent == "catch"` threw a ball immediately at any enemy HP, burning Poke Balls on full-HP targets. The policy now throws only for a shiny or when `enemy.hp_pct <= CATCH_HP_THRESHOLD_PCT` (35), and otherwise chips with the best `safe_catch_chip` move (fallback: any damaging move whose worst-case band cannot KO) before throwing. It throws at once only when no move can chip without a KO. Tests: `tests/test_v10_core.py::test_battle_policy_chips_catch_target_before_throwing`.
+
 ### Added / Fixed (P2a — FRLG elevation+water nav, even-party EXP split)
 - **Walkable grid now models the engine's elevation and water blocks (`tools/v10_extract_world.py`, `data/v10_world.json`, `src/v10/world.py`)**:
   - Extracted per-map `elevation` rows (bits 12-15 of each layout block) and `water` rows (surfable metatile behaviors 0x10-0x13/0x15/0x1A/0x1B/0x50-0x53).
