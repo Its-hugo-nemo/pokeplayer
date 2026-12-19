@@ -1602,6 +1602,141 @@ class CatchSkill:
                             progress=status in ("ok", "map_changed"), state=ctx.state)
 
 
+class PCSkill:
+    """Swap one boxed mon into the party through Bill's PC.
+
+    Bill's PC lives at (12,1) in every PokemonCenter_1F (metatile MB_PC); the
+    player stands at (12,2), faces UP and opens it.  Opening produces dialogue
+    and the PC main menu (default selection = Pokemon Storage), which the
+    runner's modal handler advances; PC_STORAGE is left to this skill by the
+    runner's modal-skip rule.  The code deposits the lowest-level non-egg party
+    member when the party is full, then withdraws the requested box slot.
+    """
+
+    name = "pc"
+    max_steps_budget = 1200
+    PC_TILE = (12, 1)
+    PC_STAND = (12, 2)
+
+    def __init__(self, box: int, box_slot: int, mon: str = "", lvl: int = 0,
+                 party_slot: int = 0) -> None:
+        self.box = int(box)
+        self.box_slot = int(box_slot)
+        self.mon = str(mon or "")
+        self.lvl = int(lvl or 0)
+        self.party_slot = int(party_slot or 0)
+        self._center: str = ""
+        self._nav: Optional[NavigateSkill] = None
+        self._deposited = False
+
+    def _pick_center(self, ctx: SkillContext, st: GameStateV2) -> str:
+        if st.map_name.endswith("_PokemonCenter_1F"):
+            return st.map_name
+        best: Optional[Tuple[int, str]] = None
+        names = [n for n in getattr(ctx.world, "maps", {}).keys()
+                 if n.endswith("_PokemonCenter_1F")]
+        for name in names:
+            try:
+                route = ctx.world.find_region_route(st.map_name, (st.x, st.y), name, None)
+            except Exception:
+                route = None
+            if route is None:
+                continue
+            cand = (len(route), name)
+            if best is None or cand < best:
+                best = cand
+        return best[1] if best else ""
+
+    def _target_box_mon(self, st: GameStateV2) -> Any:
+        boxes = getattr(st, "pc_boxes", None) or {}
+        mons = boxes.get(self.box) if isinstance(boxes, dict) else None
+        for m in (mons or []):
+            if int(getattr(m, "slot", 0) or 0) == self.box_slot:
+                return m
+        return None
+
+    def _swap_party_slot(self, st: GameStateV2) -> int:
+        party = [(i + 1, p) for i, p in enumerate(getattr(st, "party", []) or [])
+                 if not getattr(p, "is_egg", False)]
+        if not party:
+            return 1
+        if 1 <= self.party_slot <= len(party):
+            return self.party_slot
+        # Default: weakest (lowest-level) party member, keep the carry.
+        slot, _ = min(party, key=lambda t: (int(getattr(t[1], "level", 0) or 0), t[0]))
+        return int(slot)
+
+    def _open_pc(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        world = ctx.world
+        if not self._center:
+            self._center = self._pick_center(ctx, st)
+            if not self._center:
+                return SkillOutcome("failed", "no reachable Pokemon Center for PC swap",
+                                    "pc:nocenter", reason="no_route", required_state="route")
+        if st.map_name != self._center:
+            if self._nav is None or self._nav.target_map != self._center:
+                self._nav = NavigateSkill(self._center)
+            return self._nav.step(ctx)
+        stand = self.PC_STAND
+        if (st.x, st.y) != stand:
+            avoid = _visible_object_avoid(st, world)
+            path = _path_avoiding(world, st.map_name, (st.x, st.y), stand, avoid,
+                                  allow_goal_blocked=True, avoid_warps=True)
+            if path is None:
+                path = _path_avoiding(world, st.map_name, (st.x, st.y), stand, set(),
+                                      allow_goal_blocked=True, avoid_warps=True)
+            if path is None:
+                return SkillOutcome("failed", f"PC stand {stand} unreachable on {st.map_name}",
+                                    "pc:nopath", reason="no_local_path", required_state="route")
+            status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+            return SkillOutcome("running", f"walking to PC: {detail}",
+                                f"pc:walk:{st.x}:{st.y}",
+                                progress=status in ("ok", "map_changed"), state=ctx.state)
+        # At the PC stand: turn UP and press A.  Facing in RAM can be stale, so
+        # send a real directional press then A in one tick; modal screens are
+        # advanced by the runner until PC_STORAGE appears.
+        _, s2 = ctx.driver.press_and_wait(["UP"], hold_frames=10, release_frames=6, max_frames=24)
+        ctx.state = s2
+        _, s3 = ctx.driver.tap_button("A", max_frames=45)
+        ctx.state = s3
+        return SkillOutcome("running", "opening Bill's PC", "pc:open", progress=True, state=s3)
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if not st.in_game or st.in_battle:
+            return SkillOutcome("running", "waiting for overworld", "pc:wait")
+        if st.ui_screen != "PC_STORAGE":
+            return self._open_pc(ctx, st)
+        target = self._target_box_mon(st)
+        if target is None:
+            return SkillOutcome("failed", f"PC Box {self.box} slot {self.box_slot} has no mon",
+                                "pc:nomon", state=st)
+        party = [p for p in (getattr(st, "party", None) or []) if not getattr(p, "is_egg", False)]
+        fsm = ctx.fsm("pc")
+        if len(party) >= 6 and not self._deposited:
+            slot = self._swap_party_slot(st)
+            res = fsm.deposit(slot)
+            ctx.state = res.state
+            if not res.ok:
+                return SkillOutcome("failed", f"PC deposit slot {slot}: {res.detail}",
+                                    "pc:deposit:fail", state=res.state)
+            self._deposited = True
+            return SkillOutcome("running", f"deposited party slot {slot}; withdrawing {self.mon or target.species}",
+                                "pc:deposit:ok", progress=True, state=res.state)
+        if len(party) < 6:
+            res = fsm.withdraw(self.box, self.box_slot)
+            ctx.state = res.state
+            if not res.ok:
+                return SkillOutcome("failed", f"PC withdraw box {self.box} slot {self.box_slot}: {res.detail}",
+                                    "pc:withdraw:fail", state=res.state)
+            return SkillOutcome("done",
+                                f"PC swap: deposited weakest party member and withdrew {target.species} L{target.level} "
+                                f"from Box {self.box} slot {self.box_slot}",
+                                "pc:swap:ok", progress=True, done=True, state=res.state)
+        return SkillOutcome("running", "party full; preparing deposit", "pc:waitfull", state=st)
+
+
 def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLedger) -> Any:
     """Turn a planner Task into the matching skill instance."""
     p = task.param_dict
@@ -1613,6 +1748,10 @@ def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLe
         return ExploreSkill(str(p["map"]))
     if task.kind == "quest":
         return QuestSkill(str(p.get("id", "")))
+    if task.kind == "pc_swap":
+        return PCSkill(int(p.get("box", 0)), int(p.get("slot", 0)),
+                       mon=str(p.get("mon", "") or ""), lvl=int(p.get("lvl", 0) or 0),
+                       party_slot=int(p.get("party_slot", 0) or 0))
     if task.kind == "train":
         return TrainSkill(int(p.get("level_target", 1)), int(p.get("evolve_for", 0) or 0),
                           even=bool(int(p.get("even", 0) or 0)),

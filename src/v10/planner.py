@@ -393,6 +393,29 @@ class Planner:
             if mart:
                 out.append(Task("restock", (("map", mart), ("purchases", ((4, 10),)))))
 
+        # 3b. PC swap candidates: when the party is full, offer each boxed mon
+        # from Bill's PC so the commander can consider the PC when planning for
+        # an upcoming gym or after a lost battle. The skill deposits the weakest
+        # non-egg party member and withdraws the chosen boxed mon.
+        try:
+            party_n = len([p for p in (state.party or []) if not getattr(p, "is_egg", False)])
+            boxes = getattr(state, "pc_boxes", None) or {}
+            rows = []
+            if party_n >= 6:
+                for box_no, mons in (boxes.items() if isinstance(boxes, dict) else []):
+                    for m in (mons or []):
+                        if getattr(m, "is_egg", False) or getattr(m, "species", "") in ("", "-"):
+                            continue
+                        rows.append((int(getattr(m, "level", 0) or 0), int(box_no),
+                                     int(getattr(m, "slot", 0) or 0),
+                                     str(getattr(m, "species", "") or "")))
+            rows.sort(key=lambda r: (-r[0], r[1], r[2]))
+            for lvl, box_no, slot, species in rows[:8]:
+                out.append(Task("pc_swap", (("box", box_no), ("slot", slot),
+                                            ("mon", species), ("lvl", lvl))))
+        except Exception:
+            pass
+
         # 4. Exploration (all maps/landmarks).
         target_map = self.nearest_unvisited_landmark(ledger)
         if target_map is not None:

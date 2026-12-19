@@ -18,7 +18,7 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from ..contracts import GameStateV2
 from .ledger import ProgressLedger, V10MemoryReader
 from .loopguard import GuardDecision, LoopGuard, durable_fingerprint
-from .memory import ModelMemory, commander_digest
+from .memory import ModelMemory, commander_digest, goal_for_task
 from .planner import Planner, Task, party_needs_healing
 from .skills import (
     BattleSkill, ChallengeSkill, HealSkill, NavigateSkill, SkillContext, SkillOutcome,
@@ -980,7 +980,14 @@ class EngineV10:
             and self.active_skill is not None
             and getattr(self.active_skill, "name", "") == "shop"
         )
-        if (state.ui_screen != "OVERWORLD" or state.field_locked) and not skip_modal_for_shop:
+        # PCStorageFSM owns PC_STORAGE while a PC swap task is active; the
+        # generic close-B handler must not slam the storage UI shut mid-swap.
+        skip_modal_for_pc = (
+            state.ui_screen == "PC_STORAGE"
+            and self.active_skill is not None
+            and getattr(self.active_skill, "name", "") == "pc"
+        )
+        if (state.ui_screen != "OVERWORLD" or state.field_locked) and not skip_modal_for_shop and not skip_modal_for_pc:
             if state.ui_screen != "OVERWORLD":
                 settled, st = self._settle_screen(state)
                 if not settled:
@@ -1207,6 +1214,14 @@ class EngineV10:
         seen: Set[str] = set()
         out: List[Task] = []
         cands: List[Task] = []
+        # PC boxes are RAM-resident; read them once per candidate build so the
+        # commander sees Bill's PC contents even outside a Pokemon Center.
+        try:
+            if not getattr(state, "pc_boxes", None):
+                snap = self.decoder.read_state(read_all_pc_boxes=True)
+                state.pc_boxes = getattr(snap, "pc_boxes", None) or {}
+        except Exception:
+            pass
         if self._pending_failure:
             try:
                 pre = self.planner.prerequisite_task(state, ledger, self._pending_failure)
@@ -1340,6 +1355,27 @@ class EngineV10:
                     self.memory.save(self.state_dir)
                 except Exception:
                     pass
+        if (not held) and self.memory is not None and "goal_focus" not in patch_applied:
+            # Goal focus must describe current work, not stay pinned to the
+            # initial campaign goal.  When the model didn't set it explicitly,
+            # follow the chosen task; explicit model choices still win.
+            try:
+                mapped = goal_for_task(chosen)
+                if mapped and mapped != self.memory.goal_focus:
+                    done = False
+                    try:
+                        done = bool(ledger.goals(self.world).get(mapped, {}).get("done"))
+                    except Exception:
+                        pass
+                    if not done:
+                        self.memory.goal_focus = mapped
+                        self.memory.goal_focus_step = int(self.step_count or 0)
+                        try:
+                            self.memory.save(self.state_dir)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
         self._last_committed_key = chosen.key
         try:
             from .commander import decision_line

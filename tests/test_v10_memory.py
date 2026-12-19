@@ -145,7 +145,17 @@ def test_lesson_requires_recent_evidence_step():
     assert any("evidence_step" in e for e in errors)
     _, errors = mem.apply_patch({"lessons_add": [{"text": "Pidgey is weak to electric", "evidence_step": 900}]},
                                 ledger=led, world=WORLD, step=10)
-    assert any("not recent" in e for e in errors)
+    assert any("future" in e for e in errors)
+    assert mem.lessons == []
+    # Older evidence is allowed: the model may cite a past failed battle/route
+    # for a lesson learned later (the old 200-step 'not recent' rejection was
+    # rejecting whole patches, including goal_focus updates).
+    applied, errors = mem.apply_patch(
+        {"lessons_add": [{"text": "Sandshrew is Electric-proof for Lt. Surge",
+                          "evidence_step": 2}]},
+        ledger=led, world=WORLD, step=10)
+    assert not errors
+    assert len(mem.lessons) == 1 and mem.lessons[0]["evidence_step"] == 2
     _, errors = mem.apply_patch({"lessons_add": [{"text": "Pidgey is weak to electric", "evidence_step": 8,
                                                   "bind_kind": "map", "bind_value": "NOPE_MAP"}]},
                                 ledger=led, world=WORLD, step=10)

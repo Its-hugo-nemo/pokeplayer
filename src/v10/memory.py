@@ -113,6 +113,7 @@ class ModelMemory:
     lessons: List[Dict[str, Any]] = field(default_factory=list)
     plan_version: int = 0
     updated_step: int = 0
+    goal_focus_step: int = 0
     # code-owned macro progress tracker: task_key -> counters
     macro: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _next_lesson_id: int = 1
@@ -125,6 +126,7 @@ class ModelMemory:
             "lessons": self.lessons,
             "plan_version": self.plan_version,
             "updated_step": self.updated_step,
+            "goal_focus_step": self.goal_focus_step,
             "macro": self.macro,
             "next_lesson_id": self._next_lesson_id,
         }
@@ -137,6 +139,7 @@ class ModelMemory:
             lessons=list(d.get("lessons") or []),
             plan_version=int(d.get("plan_version") or 0),
             updated_step=int(d.get("updated_step") or 0),
+            goal_focus_step=int(d.get("goal_focus_step") or d.get("updated_step") or 0),
             macro=dict(d.get("macro") or {}),
             _next_lesson_id=int(d.get("next_lesson_id") or 1),
         )
@@ -322,9 +325,11 @@ class ModelMemory:
                 if ev <= 0:
                     errors.append("lesson requires evidence_step")
                     continue
-                if step and not (step - EVIDENCE_WINDOW_STEPS <= ev <= step + 5):
-                    errors.append(f"lesson evidence_step {ev} is not recent (step {step})")
+                if step and ev > step + 5:
+                    errors.append(f"lesson evidence_step {ev} is in the future (step {step})")
                     continue
+                if step:
+                    ev = min(ev, int(step))
                 kind = str(raw.get("bind_kind") or "").strip().lower()
                 if kind not in ("", "map", "battle", "level", "badge"):
                     errors.append(f"lesson bind_kind {kind!r} invalid")
@@ -379,6 +384,8 @@ class ModelMemory:
 
         applied: Dict[str, Any] = {}
         if new_focus is not None:
+            if new_focus != self.goal_focus:
+                self.goal_focus_step = int(step or 0)
             self.goal_focus = new_focus
             applied["goal_focus"] = new_focus
         if new_team is not None:
@@ -526,6 +533,59 @@ def _party_rows(state: Any) -> List[Dict[str, Any]]:
     return rows
 
 
+def _pc_box_rows(state: Any, limit: int = 24) -> Tuple[List[Dict[str, Any]], int]:
+    """Compact Bill's PC summary: box, slot, species, level; highest level first."""
+    raw: List[Dict[str, Any]] = []
+    boxes = getattr(state, "pc_boxes", None) or {}
+    try:
+        iterable = boxes.items() if isinstance(boxes, dict) else enumerate(boxes, start=1)
+        for box_no, mons in iterable:
+            for m in (mons or []):
+                if getattr(m, "is_egg", False):
+                    continue
+                raw.append({
+                    "box": int(getattr(m, "box", box_no) or box_no or 0),
+                    "slot": int(getattr(m, "slot", 0) or 0),
+                    "species": str(getattr(m, "species", "") or ""),
+                    "species_id": int(getattr(m, "species_id", 0) or 0),
+                    "level": int(getattr(m, "level", 0) or 0),
+                    "nickname": str(getattr(m, "nickname", "") or ""),
+                })
+    except Exception:
+        return [], 0
+    total = len(raw)
+    raw.sort(key=lambda r: (-r["level"], r["box"], r["slot"]))
+    return raw[:limit], total
+
+
+def goal_for_task(task: Any) -> str:
+    """Map an executable task to the active goal its work advances."""
+    if task is None:
+        return ""
+    kind = str(getattr(task, "kind", "") or "")
+    try:
+        p = dict(getattr(task, "param_dict", {}) or {})
+    except Exception:
+        p = {}
+    if kind == "catch":
+        return "complete_pokedex"
+    if kind == "explore":
+        return "explore_world"
+    if kind == "train":
+        if int(p.get("even", 0) or 0):
+            return "even_party"
+        if int(p.get("evolve_for", 0) or 0):
+            return "complete_pokedex"
+    if kind == "challenge":
+        ck = str(p.get("kind", "gym") or "gym").lower()
+        if ck == "gym":
+            return "all_gym_badges"
+        if ck in ("elite_four", "elite", "champion"):
+            return "beat_elite_four"
+        return "beat_major_trainers"
+    return ""
+
+
 def commander_digest(
     state: Any,
     ledger: Any,
@@ -589,6 +649,13 @@ def commander_digest(
     except Exception:
         pass
     try:
+        box_rows, box_total = _pc_box_rows(state)
+        facts["pc_box_count"] = int(box_total)
+        facts["pc_boxes"] = box_rows
+        facts["pc_boxes_truncated"] = bool(box_total > len(box_rows))
+    except Exception:
+        pass
+    try:
         ticket = any("ticket" in str(getattr(it, "name", "")).lower()
                      for it in (getattr(state.bag, "key_items", None) or []))
         facts["has_ss_ticket"] = ticket
@@ -630,6 +697,8 @@ def commander_digest(
 
     plan = {
         "goal_focus": memory.goal_focus,
+        "goal_focus_step": int(getattr(memory, "goal_focus_step", 0) or 0),
+        "goal_focus_age_steps": max(0, int(step) - int(getattr(memory, "goal_focus_step", 0) or 0)) if step else 0,
         "team_plan": memory.team_plan,
         "lessons": [
             {"id": int(l.get("id", 0) or 0), "text": str(l.get("text", ""))[:LESSON_TEXT_MAX],
