@@ -207,7 +207,15 @@ def main() -> int:
                     plan_info = {}
                     if plan_mem is not None:
                         try:
+                            try:
+                                from src.v10.memory import GOAL_FOCUS_MAX_SECONDS
+                                _max_s = int(GOAL_FOCUS_MAX_SECONDS)
+                            except Exception:
+                                _max_s = 1800
                             plan_info = {"goal_focus": getattr(plan_mem, "goal_focus", ""),
+                                         "goal_focus_age_seconds": int(plan_mem.goal_age_seconds()) if hasattr(plan_mem, "goal_age_seconds") else 0,
+                                         "goal_focus_max_seconds": _max_s,
+                                         "goal_rotation_due": bool(plan_mem.goal_rotation_due()) if hasattr(plan_mem, "goal_rotation_due") else False,
                                          "team_plan": getattr(plan_mem, "team_plan", {}) or {},
                                          "lessons": list(getattr(plan_mem, "lessons", []) or [])[-12:],
                                          "plan_version": int(getattr(plan_mem, "plan_version", 0) or 0),

@@ -724,7 +724,7 @@ function renderGoalsAndStrategy() {
     html += `<div class="goal-box prep">
       <div class="goal-lvl">ACTIVE GOAL · plan v${plan.plan_version || 0}</div>
       <div class="goal-obj">${esc(plan.goal_focus)}</div>
-      <div class="goal-meta">updated step #${plan.updated_step || 0}</div></div>`;
+      <div class="goal-meta">updated step #${plan.updated_step || 0}${plan.goal_focus_age_seconds != null ? ` · active ${Math.floor((plan.goal_focus_age_seconds || 0) / 60)}m / ${Math.round((plan.goal_focus_max_seconds || 1800) / 60)}m${plan.goal_rotation_due ? " · rotating now" : ""}` : ""}</div></div>`;
   }
   for (const gid of gids) {
     const g = goals[gid] || {};
