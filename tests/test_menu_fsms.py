@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import unittest
 
+from src.charset import encode_gen3_string
 from src.emulator import KEY_BITS
 from src.frame_driver import FrameDriver
 from src.menu_fsms import (
@@ -40,8 +41,15 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
         self.emu.set_party([m1, m2])
         self.emu.set_flag(FLAG_SYS_POKEDEX_GET, True)
 
-        # Simulate FRLG Start Menu -> Party Menu -> Context Menu [0:SUMMARY, 1:CUT, 2:STRENGTH, 3:SWITCH]
-        mode = {"stage": "OVERWORLD", "ctx_cursor": 0, "swap_src": -1, "cut_triggered": False}
+        # Simulate the real FRLG field party menu flow:
+        #   A on mon -> "Do what with this PKMN?" [0:SUMMARY, 1:CUT, 2:STRENGTH, 3:SWITCH]
+        #   A on SWITCH -> "Move to where?" with cursor in gPartyMenu.slotId2
+        #   A on target slot -> swap (slide) and back to the list.
+        mode = {"stage": "OVERWORLD", "ctx_cursor": 0, "cut_triggered": False}
+        var4 = self.sym.addr("gStringVar4")
+
+        def set_dialogue(text):
+            self.emu.write_bytes(var4, encode_gen3_string(text, max_len=160))
 
         def handler(e: FakeEmulator, mask: int) -> None:
             st = mode["stage"]
@@ -58,6 +66,8 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
                     mode["stage"] = "PARTY"
                     e.write_u32(self.sym.addr("gMain") + 0x04, self.sym.addr("CB2_UpdatePartyMenu"))
                     e.write_u8(self.sym.addr("gPartyMenu") + 9, 0)
+                    e.write_u8(self.sym.addr("gPartyMenu") + 10, 0)
+                    set_dialogue("")
                 elif mask & KEY_BITS["B"]:
                     mode["stage"] = "OVERWORLD"
                     e.write_u8(self.sym.addr("sLockFieldControls"), 0)
@@ -65,29 +75,40 @@ class TestMenuFSMsAndFrameDriver(unittest.TestCase):
             elif st == "PARTY":
                 cur = struct.unpack("<b", e.read_bytes(self.sym.addr("gPartyMenu") + 9, 1))[0]
                 if mask & KEY_BITS["DOWN"]:
-                    e.write_u8(self.sym.addr("gPartyMenu") + 9, (cur + 1) % 2)
+                    e.write_u8(self.sym.addr("gPartyMenu") + 9, min(1, cur + 1))
                 elif mask & KEY_BITS["UP"]:
-                    e.write_u8(self.sym.addr("gPartyMenu") + 9, (cur - 1) % 2)
+                    e.write_u8(self.sym.addr("gPartyMenu") + 9, max(0, cur - 1))
                 elif mask & KEY_BITS["A"]:
-                    if mode["swap_src"] == -1:
-                        mode["stage"] = "PARTY_CTX"
-                        mode["ctx_cursor"] = 0
-                    else:
-                        # Swap slots!
-                        e.set_party([m2, m1])
-                        mode["swap_src"] = -1
+                    mode["stage"] = "PARTY_CTX"
+                    mode["ctx_cursor"] = 0
+                    set_dialogue("Do what with this PKMN?")
                 elif mask & KEY_BITS["B"]:
                     mode["stage"] = "START"
                     e.write_u32(self.sym.addr("gMain") + 0x04, self.sym.addr("CB2_Overworld"))
+                    set_dialogue("")
             elif st == "PARTY_CTX":
                 if mask & KEY_BITS["DOWN"]:
                     mode["ctx_cursor"] += 1
                 elif mask & KEY_BITS["A"]:
                     if mode["ctx_cursor"] in (1, 2):
                         mode["cut_triggered"] = True  # BUG if HM triggered!
-                    elif mode["ctx_cursor"] == 3:     # SWITCH = 1 + 2 field moves
-                        mode["swap_src"] = 1
                         mode["stage"] = "PARTY"
+                        set_dialogue("")
+                    elif mode["ctx_cursor"] == 3:     # SWITCH = 1 + 2 field moves
+                        mode["stage"] = "MOVE_TO_WHERE"
+                        e.write_u8(self.sym.addr("gPartyMenu") + 10, 1)  # slotId2 = source
+                        set_dialogue("Move to where?")
+            elif st == "MOVE_TO_WHERE":
+                cur2 = struct.unpack("<b", e.read_bytes(self.sym.addr("gPartyMenu") + 10, 1))[0]
+                if mask & KEY_BITS["DOWN"]:
+                    e.write_u8(self.sym.addr("gPartyMenu") + 10, min(1, cur2 + 1))
+                elif mask & KEY_BITS["UP"]:
+                    e.write_u8(self.sym.addr("gPartyMenu") + 10, max(0, cur2 - 1))
+                elif mask & KEY_BITS["A"] and cur2 == 0:
+                    e.set_party([m2, m1])
+                    e.write_u8(self.sym.addr("gPartyMenu") + 9, 0)
+                    mode["stage"] = "PARTY"
+                    set_dialogue("")
 
         self.emu.on_key_press = handler
         fsm = PartyMenuFSM(self.driver)

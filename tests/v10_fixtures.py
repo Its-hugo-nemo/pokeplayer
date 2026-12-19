@@ -119,6 +119,8 @@ class FakeWorldDriver:
             return True, "MAP_CHANGED"
         if not m.walkable(nx, ny):
             return False, "BLOCKED"
+        if not m.elevation_compatible((st.x, st.y), (nx, ny)):
+            return False, "BLOCKED"
         # Warp tile triggers a map transition.
         w = m.warp_at(nx, ny)
         if w is not None:

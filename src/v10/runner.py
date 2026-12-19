@@ -1214,17 +1214,17 @@ class EngineV10:
                     cands.append(pre)
             except Exception:
                 pass
-        if (self.memory is not None
-                and str(getattr(self.memory, "goal_focus", "")) == "even_party"):
-            # Tonight's focus: level the party evenly (weakest members up to within
-            # 2 levels of the strongest) before pushing gyms.  Offer the train(even)
-            # order first unless someone needs healing, which stays the top candidate
-            # from the planner below.
+        if not party_needs_healing(state, ledger):
+            # Even-party training is a standing Barrett order (2026-12-18): while the
+            # bench is not even (weakest more than 2 below the second-highest, carry
+            # excluded), the even-train order is always offered first.  It must NOT
+            # depend on memory.goal_focus: the commander overwrote goal_focus back to
+            # beat_major_trainers and the weakest mons sat at L4-8 all session.
             try:
-                if not party_needs_healing(state, ledger):
-                    lv = [int(p.level) for p in state.party if not getattr(p, "is_egg", False)]
-                    if len(lv) >= 2 and max(lv) - min(lv) > 2:
-                        cands.append(Task("train", (("even", 1), ("spread", 2))))
+                from .ledger import even_party_state
+                lv = [int(p.level) for p in state.party if not getattr(p, "is_egg", False)]
+                if len(lv) >= 2 and not even_party_state(lv)[0]:
+                    cands.append(Task("train", (("even", 1), ("spread", 2))))
             except Exception:
                 pass
         try:

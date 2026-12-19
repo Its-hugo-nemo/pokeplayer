@@ -106,12 +106,60 @@ class WorldMap:
     region: str = ""
     ledges: Optional[List[str]] = None
     impassable: Optional[List[str]] = None
+    elevation: Optional[List[str]] = None
+    water: Optional[List[str]] = None
 
     def __post_init__(self) -> None:
         if self.ledges is not None:
             self.ledges = _normalize_ledges(self.ledges, self.width, self.height)
         if self.impassable is not None:
             self.impassable = _normalize_ledges(self.impassable, self.width, self.height)
+        if self.elevation is not None:
+            self.elevation = _normalize_ledges(self.elevation, self.width, self.height)
+        if self.water is not None:
+            self.water = _normalize_ledges(self.water, self.width, self.height)
+
+    # FRLG walking refuses a destination tile whose elevation differs from the
+    # player's current elevation: IsElevationMismatchAt returns FALSE when the
+    # player's elevation is 0 or the destination is 0/15, else it requires a
+    # match (pret/pokefirered src/event_object_movement.c).  currentElevation
+    # is the tile the player stands on (ObjectEventUpdateElevation).  Water is
+    # elevation 1 with collision 0 (surfable), so collision alone routes walks
+    # into ponds; ``water`` hard-blocks it and elevation catches the rest.
+    WALK_ANY_ELEVATIONS = (0, 15)
+
+    def elevation_at(self, x: int, y: int) -> int:
+        """Tile elevation 0..15; 0 when the pack has no elevation grid."""
+        if not self.elevation or not self.in_bounds(x, y):
+            return 0
+        if y >= len(self.elevation) or x >= len(self.elevation[y]):
+            return 0
+        try:
+            return int(self.elevation[y][x], 16)
+        except ValueError:
+            return 0
+
+    def elevation_compatible(self, from_xy: Tuple[int, int], to_xy: Tuple[int, int]) -> bool:
+        """True when a walk from ``from_xy`` to ``to_xy`` passes the engine's elevation check.
+
+        Source elevation 0 (a stair/ramp tile) never blocks; destination 0/15
+        never blocks; otherwise the destination must equal the source.  Source
+        15 is NOT a wildcard in the engine (it keeps the previous elevation) but
+        no FRLG layout uses it.
+        """
+        ce = self.elevation_at(from_xy[0], from_xy[1])
+        de = self.elevation_at(to_xy[0], to_xy[1])
+        if ce == 0 or de in (0, 15):
+            return True
+        return ce == de
+
+    def is_water(self, x: int, y: int) -> bool:
+        """True on surfable water (collision 0 in the layout, not walkable on foot)."""
+        if not self.water or not self.in_bounds(x, y):
+            return False
+        if y >= len(self.water) or x >= len(self.water[y]):
+            return False
+        return self.water[y][x] == "1"
 
     def in_bounds(self, x: int, y: int) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height
@@ -134,12 +182,12 @@ class WorldMap:
         return CHAR_LEDGE_DIR.get(self.ledges[y][x])
 
     def walkable(self, x: int, y: int) -> bool:
-        """True iff (x, y) is in bounds, has collision '0', and is not a ledge tile."""
+        """True iff (x, y) is in bounds, collision '0', not water, and not a ledge tile."""
         if not self.in_bounds(x, y):
             return False
         if y >= len(self.collision) or x >= len(self.collision[y]):
             return False
-        return self.collision[y][x] == "0" and self.ledge_at(x, y) is None
+        return self.collision[y][x] == "0" and not self.is_water(x, y) and self.ledge_at(x, y) is None
 
     def is_grass(self, x: int, y: int) -> bool:
         return bool(self.tall_grass) and self.in_bounds(x, y) and self.tall_grass[y][x] == "1"
@@ -200,6 +248,10 @@ class World:
     # an NPC that later moves must not amputate a map's region graph forever (that
     # produced the "no static route ... (14,8)" trap only a service restart cleared).
     BLOCKED_TILE_TTL_SEC = 120.0
+    # A tile that blocks again after its block expired is not a transient press
+    # drop or a passing NPC: double its block TTL per strike (capped) so a
+    # permanently refused tile is not re-tried every 2 minutes for hours.
+    BLOCKED_TILE_MAX_TTL_SEC = 1800.0
 
     def __init__(self, pack: dict) -> None:
         self.pack = pack
@@ -208,6 +260,7 @@ class World:
         # fossil in a 2-tile corridor). Paths avoid them until they expire.
         self.blocked_tiles: Dict[str, Set[Tuple[int, int]]] = {}
         self._blocked_at: Dict[str, Dict[Tuple[int, int], float]] = {}
+        self._blocked_strikes: Dict[str, Dict[Tuple[int, int], int]] = {}
         self._clock = time.monotonic
         self.maps: Dict[str, WorldMap] = {}
         for name, m in pack.get("maps", {}).items():
@@ -240,6 +293,8 @@ class World:
                 region=m.get("region", ""),
                 ledges=m.get("ledges"),
                 impassable=m.get("impassable"),
+                elevation=m.get("elevation"),
+                water=m.get("water"),
             )
         self.major_trainers: List[dict] = list(pack.get("major_trainers", []))
         self.trainer_names: Dict[str, str] = dict(pack.get("trainer_names", {}))
@@ -316,6 +371,12 @@ class World:
             return None
         if not dest.walkable(dx, dy):
             return None
+        # Border crossing is a normal 1-tile walk: elevation must match across
+        # the seam (source 0 / destination 0 or 15 are wildcards).
+        src_elev = m.elevation_at(x, y)
+        dst_elev = dest.elevation_at(dx, dy)
+        if not (src_elev == 0 or dst_elev in (0, 15) or src_elev == dst_elev):
+            return None
         return dest.name, (dx, dy)
 
     def border_exits(self, map_name: str, direction: str) -> List[Tuple[int, int]]:
@@ -378,8 +439,13 @@ class World:
             # refuses entry when its MB_IMPASSABLE_* flag names the OPPOSITE direction
             # (e.g. stepping DOWN onto a row-14 MB_IMPASSABLE_NORTH tile is blocked).
             target_refuses = m.direction_blocked(nx, ny, OPPOSITE[d])
-            if (m.in_bounds(nx, ny) and (nx, ny) not in avoid and (nx, ny) not in warp_tiles
-                    and not target_refuses):
+            # Engine rule (IsElevationMismatchAt): the destination elevation must be
+            # 0/15 or equal the tile the player walks from (water is elevation 1
+            # with collision 0; walking onto it is refused although it is surfable).
+            elev_ok = m.elevation_compatible(pos, (nx, ny))
+            base_ok = (m.in_bounds(nx, ny) and (nx, ny) not in avoid
+                       and (nx, ny) not in warp_tiles and not target_refuses and elev_ok)
+            if base_ok:
                 if (nx, ny) == goal:
                     if goal_ok:
                         yield (nx, ny)
@@ -387,9 +453,11 @@ class World:
                     yield (nx, ny)
             # Directed 2-tile ledge jump: (cx+dx, cy+dy) must be a ledge facing d,
             # and landing tile (cx+2dx, cy+2dy) must be walkable (or allowed goal).
+            # ShouldJumpLedge is checked before collision/elevation, so a ledge
+            # jump never needs an elevation match.
             if m.ledge_at(nx, ny) == d:
                 tx, ty = cx + 2 * dx, cy + 2 * dy
-                if m.in_bounds(tx, ty) and (tx, ty) not in avoid and (tx, ty) not in warp_tiles:
+                if (m.in_bounds(tx, ty) and (tx, ty) not in avoid and (tx, ty) not in warp_tiles):
                     if (tx, ty) == goal:
                         if goal_ok:
                             yield (tx, ty)
@@ -671,7 +739,14 @@ class World:
         tile = (int(xy[0]), int(xy[1]))
         self.blocked_tiles.setdefault(name, set()).add(tile)
         self._blocked_at.setdefault(name, {})[tile] = float(self._clock())
+        strikes = self._blocked_strikes.setdefault(name, {})
+        strikes[tile] = int(strikes.get(tile, 0) or 0) + 1
         self._invalidate_region_caches(name)
+
+    def _blocked_ttl(self, map_name: str, tile: Tuple[int, int]) -> float:
+        strike = int(self._blocked_strikes.get(str(map_name), {}).get(tile, 1) or 1)
+        return min(float(self.BLOCKED_TILE_TTL_SEC) * (2 ** min(max(strike - 1, 0), 5)),
+                   float(self.BLOCKED_TILE_MAX_TTL_SEC))
 
     def _invalidate_region_caches(self, map_name: Optional[str] = None) -> None:
         if map_name is None:
@@ -682,13 +757,13 @@ class World:
         self._region_route_cache.clear()
 
     def _prune_blocked(self) -> int:
-        """Drop runtime-blocking tiles older than ``BLOCKED_TILE_TTL_SEC``."""
+        """Drop runtime-blocking tiles past their TTL (strike-scaled)."""
         now = float(self._clock())
-        ttl = float(self.BLOCKED_TILE_TTL_SEC)
         dropped = 0
         for name in list(self._blocked_at):
             stamps = self._blocked_at[name]
-            stale = [t for t, ts in stamps.items() if now - ts >= ttl]
+            stale = [t for t, ts in stamps.items()
+                     if now - ts >= self._blocked_ttl(name, t)]
             for t in stale:
                 stamps.pop(t, None)
                 self.blocked_tiles.get(name, set()).discard(t)
@@ -715,11 +790,13 @@ class World:
             n = sum(len(v) for v in self.blocked_tiles.values())
             self.blocked_tiles.clear()
             self._blocked_at.clear()
+            self._blocked_strikes.clear()
             target: Optional[str] = None
         else:
             target = str(map_name)
             n = len(self.blocked_tiles.pop(target, set()))
             self._blocked_at.pop(target, None)
+            self._blocked_strikes.pop(target, None)
         if n:
             self._invalidate_region_caches(target)
         return n

@@ -164,9 +164,22 @@ class PartyMenuActuator:
             )
         return st
 
-    def navigate(self, target_slot: int, max_moves: int = 24) -> MenuResult:
-        """Steer gPartyMenu.slotId to target_slot (1-based), verifying every press."""
+    def navigate(self, target_slot: int, max_moves: int = 24,
+                 use_slot2: bool = False) -> MenuResult:
+        """Steer the party cursor to target_slot (1-based), verifying every press.
+
+        ``use_slot2`` reads ``gPartyMenu.slotId2`` instead of ``slotId``: during
+        the field "Move to where?" prompt (PARTY_ACTION_SWITCH) the moving cursor
+        is slotId2 (GetCurrentPartySlotPtr) while slotId stays on the source mon.
+        """
         target_idx = int(target_slot) - 1
+        slot_attr = "party_menu_slot2" if use_slot2 else "party_menu_slot"
+
+        def _cursor(s: GameStateV2) -> int:
+            try:
+                return int(getattr(s, slot_attr, 0) or 0)
+            except Exception:
+                return 0
         st = self._read()
         if st.ui_screen != "PARTY_MENU":
             return MenuResult(False, "FAILED", f"Expected PARTY_MENU, got {st.ui_screen}.", st)
@@ -184,25 +197,25 @@ class PartyMenuActuator:
                 if st.ui_screen != "PARTY_MENU":
                     return MenuResult(False, "ABORTED", f"Left PARTY_MENU while closing overlay ({st.ui_screen}).", st)
                 continue
-            cur = self._slot(st)
+            cur = _cursor(st)
             if cur == target_idx:
                 ok, st2 = self._poll(
-                    lambda s: s.ui_screen == "PARTY_MENU" and self._slot(s) == target_idx,
+                    lambda s: s.ui_screen == "PARTY_MENU" and _cursor(s) == target_idx,
                     max_frames=6, poll_every=2,
                 )
-                if st2.ui_screen == "PARTY_MENU" and self._slot(st2) == target_idx:
+                if st2.ui_screen == "PARTY_MENU" and _cursor(st2) == target_idx:
                     return MenuResult(True, "OK", f"Cursor on slot {target_slot} (verified).", st2)
                 continue
             btn = "DOWN" if (cur < 0 or cur >= PARTY_SLOT_CONFIRM or cur < target_idx) else "UP"
             prev = cur
             _, st2 = self.driver.tap_button(
                 btn,
-                predicate=lambda s, p=prev: self._slot(s) != p or s.ui_screen != "PARTY_MENU",
+                predicate=lambda s, p=prev: _cursor(s) != p or s.ui_screen != "PARTY_MENU",
                 max_frames=45,
             )
             if st2.ui_screen != "PARTY_MENU":
                 return MenuResult(False, "ABORTED", f"Left PARTY_MENU while navigating ({st2.ui_screen}).", st2)
-            new = self._slot(st2)
+            new = _cursor(st2)
             if new == prev:
                 blocked += 1
                 st3 = self._read()
@@ -220,7 +233,7 @@ class PartyMenuActuator:
             else:
                 blocked = 0
         st = self._read()
-        return MenuResult(False, "TIMEOUT", f"Failed to reach party slot {target_slot} (at {self._slot(st) + 1}).", st)
+        return MenuResult(False, "TIMEOUT", f"Failed to reach party slot {target_slot} (at {_cursor(st) + 1}).", st)
 
     def confirm_send_out(self, target_slot: int, attempts: int = 3) -> MenuResult:
         """Select the hovered mon and confirm SHIFT / SEND OUT with verified presses.
@@ -385,43 +398,104 @@ class PartyMenuFSM:
         return MenuResult(True, "OK", "Opened PARTY_MENU.", st)
 
     def swap_party_lead(self, slot: int) -> MenuResult:
-        """Swap `slot` (2..6) into Slot 1 using dynamic field-move offset for SWITCH."""
-        st = self.driver.decoder.read_state()
-        if not (2 <= slot <= len(st.party)):
-            return MenuResult(False, "FAILED", f"Invalid lead swap slot {slot}.", st)
+        """Swap party ``slot`` (2..6) into Slot 1 from the field party menu.
 
-        target_mon = st.party[slot - 1]
-        # CRITICAL FRLG FIX: Field moves (Cut/Fly/Surf/Strength/Flash/Dig/etc.) appear BEFORE SWITCH!
-        # Context menu order: [0: SUMMARY, 1..K: field moves, K+1: SWITCH, K+2: ITEM, K+3: CANCEL]
-        switch_down_presses = 1 + len(target_mon.field_moves)
+        FRLG flow (pret/pokefirered src/party_menu.c SetPartyMonFieldSelectionActions,
+        CursorCB_Switch, GetCurrentPartySlotPtr, SwitchPartyMon):
+          * A on the mon opens "Do what with this PKMN?" with the cursor on SUMMARY.
+            Actions are [SUMMARY, <field moves...>, SWITCH, ITEM/MAIL, CANCEL];
+            SWITCH is 1 + len(mon.field_moves) DOWNs from SUMMARY.
+          * A on SWITCH prints "Move to where?" and moves the cursor with
+            gPartyMenu.slotId2, NOT slotId (slotId stays on the source index).
+            Navigation here must read slotId2 or it sees a frozen cursor and times
+            out (the old code's live failure: "Lead Pokemon PID did not update").
+          * A on the destination runs the slide animation; gPlayerParty is swapped
+            inside SwitchPartyMon() before the list returns.  Wait for party[0].pid
+            and never press B while the animation runs.
+        """
+        st = self.driver.decoder.read_state()
+        if not (2 <= int(slot) <= len(st.party)):
+            return MenuResult(False, "FAILED", f"Invalid lead swap slot {slot}.", st)
+        target = st.party[slot - 1]
+        target_pid = int(getattr(target, "pid", 0) or 0)
+
+        def _lead_pid(s: GameStateV2) -> int:
+            return int(getattr(s.party[0], "pid", 0) or 0) if s.party else 0
+
+        if _lead_pid(st) == target_pid:
+            return MenuResult(True, "OK", f"{target.species} already leads.", st)
 
         opened = self.open_party_from_overworld()
         if not opened.ok:
             return opened
-
+        st = opened.state
         nav = self.navigate_to_slot(slot)
         if not nav.ok:
             st = _unwind_to_overworld(self.driver)
             return MenuResult(False, nav.status, nav.detail, st)
+        st = nav.state
+        actuator = PartyMenuActuator(self.driver)
 
-        # Open context menu for target mon
-        _, st = self.driver.tap_button("A", max_frames=24)
-        for _ in range(switch_down_presses):
+        # Selection window: "Do what with this PKMN?"
+        _, st = self.driver.tap_button(
+            "A",
+            predicate=lambda s: actuator.overlay_open(s) or s.ui_screen != "PARTY_MENU",
+            max_frames=60,
+        )
+        if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
+            self.driver.tap_button("B", max_frames=75)
+            self.driver.wait_until(lambda s: s.ui_screen == "PARTY_MENU", max_frames=90)
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, "FAILED", "Opened SUMMARY instead of the selection window.", st)
+        if st.ui_screen != "PARTY_MENU" or not actuator.overlay_open(st):
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, "FAILED", f"Selection window did not open (ui={st.ui_screen}).", st)
+
+        mon = st.party[slot - 1] if slot - 1 < len(st.party) else target
+        downs = 1 + len(list(getattr(mon, "field_moves", []) or []))
+        for _ in range(downs):
             _, st = self.driver.tap_button("DOWN", max_frames=18)
-        # Confirm SWITCH
-        _, st = self.driver.tap_button("A", max_frames=24)
+        _, st = self.driver.tap_button(
+            "A",
+            predicate=lambda s: "move to where" in str(s.dialogue or "").lower()
+            or s.ui_screen != "PARTY_MENU",
+            max_frames=60,
+        )
+        if st.ui_screen in ("SUMMARY_SCREEN", "MOVE_LEARN"):
+            self.driver.tap_button("B", max_frames=75)
+            self.driver.wait_until(lambda s: s.ui_screen == "PARTY_MENU", max_frames=90)
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, "FAILED", "Opened SUMMARY instead of SWITCH (cursor offset).", st)
+        if st.ui_screen != "PARTY_MENU" or "move to where" not in str(st.dialogue or "").lower():
+            st = _unwind_to_overworld(self.driver)
+            return MenuResult(False, "FAILED",
+                              f"SWITCH not selected (ui={st.ui_screen}, dlg={str(st.dialogue)[:32]!r}).", st)
 
-        # Move cursor to Slot 1 and confirm swap
-        nav1 = self.navigate_to_slot(1)
+        # "Move to where?": cursor is gPartyMenu.slotId2.
+        nav1 = actuator.navigate(1, use_slot2=True)
         if not nav1.ok:
             st = _unwind_to_overworld(self.driver)
             return MenuResult(False, nav1.status, nav1.detail, st)
-
-        _, st = self.driver.tap_button("A", max_frames=36)
+        st = nav1.state
+        _, st = self.driver.tap_button(
+            "A",
+            predicate=lambda s: _lead_pid(s) == target_pid or s.ui_screen != "PARTY_MENU",
+            max_frames=180,
+        )
+        if _lead_pid(st) != target_pid:
+            ok, st2 = self.driver.wait_until(lambda s: _lead_pid(s) == target_pid, max_frames=180)
+            if ok:
+                st = st2
+        # Let the slide animation and list return settle before leaving the menu.
+        self.driver.wait_until(
+            lambda s: s.ui_screen == "PARTY_MENU" and _lead_pid(s) == target_pid,
+            max_frames=90,
+        )
         st = _unwind_to_overworld(self.driver)
-        if st.party and st.party[0].pid == target_mon.pid:
-            return MenuResult(True, "OK", f"Swapped {target_mon.species} into Lead Slot 1.", st)
-        return MenuResult(False, "FAILED", "Lead Pokemon PID did not update after swap.", st)
+        if _lead_pid(st) == target_pid:
+            return MenuResult(True, "OK", f"Swapped {target.species} into Lead Slot 1.", st)
+        return MenuResult(False, "FAILED",
+                          f"Lead Pokemon PID did not update after swap (ui={st.ui_screen}).", st)
 
     def battle_switch(self, target_party_slot: int, expected_mon: Optional[OwnPokemon] = None) -> MenuResult:
         """V8: delegate to the robust BattleInputFSM.execute_switch (kept for compatibility)."""

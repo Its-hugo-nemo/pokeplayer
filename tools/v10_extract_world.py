@@ -4,8 +4,10 @@
 Usage: python3 tools/v10_extract_world.py /path/to/pokefirered [out.json]
 
 Extracts only data; no ROM is needed.  Maps carry collision (walkable bit rows),
-tall_grass ('0'/'1' rows), ledges ('.'/'E'/'W'/'N'/'S' rows from metatile
-behaviors 0x38-0x3B) and directional impassable edges (0x30-0x37), connections, warps, objects and signs.  Encounter tables
+elevation (hex rows, bits 12-15 of each map block), water (surfable metatile
+behaviors, unwalkable without Surf), tall_grass ('0'/'1' rows),
+ledges ('.'/'E'/'W'/'N'/'S' rows from metatile behaviors 0x38-0x3B) and
+directional impassable edges (0x30-0x37), connections, warps, objects and signs.  Encounter tables
 are taken from the LeafGreen entries of src/data/wild_encounters.json.  Trainer
 ids/names and the major-trainer roster (gyms, Elite Four, Champions) come from
 the decomp headers and map scripts.
@@ -44,6 +46,26 @@ def _walkable_grid(blockdata: bytes, width: int, height: int, border_w: int, bor
     return rows
 
 
+def _elevation_grid(blockdata: bytes, width: int, height: int) -> list[str]:
+    """Map layout blockdata -> rows of hex elevation characters ('0'..'F').
+
+    FRLG checks a walk with ``IsElevationMismatchAt(currentElevation, x, y)``:
+    a destination tile whose elevation is not 0/15 must equal the player's
+    current elevation (the elevation of the tile they stand on, updated by
+    ``ObjectEventUpdateElevation``).  Water is elevation 1 (blocked from
+    land elevation 3) even though its collision bits are 0 (surfable).
+    """
+    rows = []
+    for y in range(height):
+        row = []
+        for x in range(width):
+            off = (y * width + x) * 2
+            word = blockdata[off] | (blockdata[off + 1] << 8)
+            row.append(format((word >> 12) & 0xF, "X"))
+        rows.append("".join(row))
+    return rows
+
+
 def extract(root: Path, out: Path) -> None:
     root = Path(root)
     layouts = {
@@ -72,11 +94,13 @@ def extract(root: Path, out: Path) -> None:
         w = int(lay.get("width", 0) or 0)
         h = int(lay.get("height", 0) or 0)
         grid = None
+        elev_grid = None
         blockdata_path = lay.get("blockdata_filepath")
         if w and h and blockdata_path and (root / blockdata_path).exists():
             blob = (root / blockdata_path).read_bytes()
             if len(blob) >= w * h * 2:
                 grid = _walkable_grid(blob, w, h, int(lay.get("border_width", 2)), int(lay.get("border_height", 2)))
+                elev_grid = _elevation_grid(blob, w, h)
         conns = []
         for c in m.get("connections", []) or []:
             conns.append({
@@ -126,6 +150,7 @@ def extract(root: Path, out: Path) -> None:
             "objects": objects,
             "signs": signs,
             "collision": grid,
+            "elevation": elev_grid,
         }
 
     # Species constant -> internal species id (matches national dex for 1..386).
@@ -268,6 +293,11 @@ def extract(root: Path, out: Path) -> None:
     # Tall-grass and one-way ledge rows from metatile attributes
     # (MB_TALL_GRASS = 2; MB_JUMP_EAST/WEST/NORTH/SOUTH = 0x38..0x3B).
     ledge_behaviors = {0x38: "E", 0x39: "W", 0x3A: "N", 0x3B: "S"}
+    # Surfable water behaviors (src/metatile_behavior.c sBehaviorSurfable).
+    # Their collision bits are 0 (the layout lets Surf pass) so the walk grid
+    # alone routes the player straight into ponds; walking is refused by the
+    # engine and the bot has no Surf skill.
+    water_behaviors = {0x10, 0x11, 0x12, 0x13, 0x15, 0x1A, 0x1B, 0x50, 0x51, 0x52, 0x53}
     # Metatile behaviors that block leaving the tile in a direction
     # (include/constants/metatile_behaviors.h MB_IMPASSABLE_* 0x30-0x37).
     impassable_behaviors = {
@@ -312,20 +342,24 @@ def extract(root: Path, out: Path) -> None:
             m["tall_grass"] = None
             m["ledges"] = None
             m["impassable"] = None
+            m["water"] = None
             continue
         blob = (root / blockdata_path).read_bytes()
         if len(blob) < w * h * 2:
             m["tall_grass"] = None
             m["ledges"] = None
             m["impassable"] = None
+            m["water"] = None
             continue
         rows = []
         ledge_rows = []
         imp_rows = []
+        water_rows = []
         for y in range(h):
             row = []
             lrow = []
             irow = []
+            wrow = []
             for x in range(w):
                 off = (y * w + x) * 2
                 word = blob[off] | (blob[off + 1] << 8)
@@ -343,12 +377,15 @@ def extract(root: Path, out: Path) -> None:
                 row.append("1" if behavior == 2 else "0")
                 lrow.append(ledge_behaviors.get(behavior, "."))
                 irow.append(impassable_behaviors.get(behavior, "."))
+                wrow.append("1" if behavior in water_behaviors else "0")
             rows.append("".join(row))
             ledge_rows.append("".join(lrow))
             imp_rows.append("".join(irow))
+            water_rows.append("".join(wrow))
         m["tall_grass"] = rows
         m["ledges"] = ledge_rows
         m["impassable"] = imp_rows
+        m["water"] = water_rows
 
     # Healing NPC locations (maps with a nurse NPC).
     heal_npcs = {}

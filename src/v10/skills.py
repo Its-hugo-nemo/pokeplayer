@@ -619,6 +619,7 @@ class BattleSkill:
         self.allow_run = allow_run
         self.trainee_slot = int(trainee_slot or 0)
         self._trainee_attempted = False
+        self._lead_split_done = False
         self.switches = 0
         self.switch_rejects: Set[int] = set()
         self.heal_fail = 0
@@ -674,25 +675,47 @@ class BattleSkill:
         enemy_shiny = bool(ledger.enemy_shiny) if ledger is not None else False
         trainee_action: Optional[Dict[str, Any]] = None
         trainee_reason = ""
-        if (self.trainee_slot and wild and not self._trainee_attempted
-                and intent != "catch" and not enemy_shiny and enemy is not None
-                and screen == "BATTLE_ACTION"):
-            active = self._active_mon(st)
-            active_slot = int(getattr(active, "slot", 1) or 1)
-            if active_slot == self.trainee_slot:
+        active = self._active_mon(st)
+        active_slot = int(getattr(active, "slot", 1) or 1) if active is not None else 1
+        # Even-XP lead split (Barrett 2026-12-18): the weakest healthy mon leads
+        # from the overworld; on the FIRST action of any battle switch to the
+        # strongest healthy partner.  FRLG orders switch/item actions before all
+        # moves (battle_main.c SetActionsAndBattlersTurnOrder), so the lead never
+        # takes a hit, stays alive (Cmd_getexp skips HP==0 participants), and is
+        # already in gSentPokesToOpponent -> it earns half the battle's EXP.
+        if (screen == "BATTLE_ACTION" and not self._lead_split_done
+                and self.turns == 0 and self.switches == 0 and intent != "flee"
+                and active is not None and int(getattr(active, "hp", 0) or 0) > 0):
+            strong = None
+            active_level = int(getattr(active, "level", 0) or 0)
+            for p in st.party:
+                if getattr(p, "is_egg", False) or int(p.hp) <= 0:
+                    continue
+                if int(p.slot) == active_slot:
+                    continue
+                if int(p.level) <= active_level:
+                    continue
+                if strong is None or int(p.level) > int(strong.level):
+                    strong = p
+            if strong is not None and int(strong.level) >= active_level + 3:
+                self._lead_split_done = True
                 self._trainee_attempted = True
-            else:
-                # Switch the weak trainee in once the wild mon is chipped to <= 35%
-                # HP. Gen 3 awards EXP to every participant even if it faints after
-                # the switch, so the weakest member earns its share without needing
-                # to out-damage a much higher-level enemy.
-                enemy_hp = float(getattr(enemy, "hp_pct", 100) or 100)
-                if enemy_hp <= 35.0:
-                    trainee = next((p for p in st.party if int(p.slot) == self.trainee_slot), None)
-                    if trainee is not None and int(trainee.hp) > 0:
-                        trainee_action = {"tool": "battle_switch", "slot": self.trainee_slot}
-                        trainee_reason = (f"even-train: switch in weakest {trainee.species} "
-                                          f"L{trainee.level} for EXP")
+                trainee_action = {"tool": "battle_switch", "slot": int(strong.slot)}
+                trainee_reason = (f"lead split: {active.species} L{active_level} -> "
+                                  f"{strong.species} L{strong.level} (shared EXP)")
+        if (trainee_action is None and self.trainee_slot and wild
+                and not self._trainee_attempted and intent != "catch"
+                and not enemy_shiny and enemy is not None
+                and screen == "BATTLE_ACTION" and active_slot != self.trainee_slot):
+            # Fallback when the overworld lead swap could not run: bring the
+            # weakest healthy member in once the wild mon is chipped to <= 35% HP.
+            enemy_hp = float(getattr(enemy, "hp_pct", 100) or 100)
+            if enemy_hp <= 35.0:
+                trainee = next((p for p in st.party if int(p.slot) == self.trainee_slot), None)
+                if trainee is not None and int(trainee.hp) > 0:
+                    trainee_action = {"tool": "battle_switch", "slot": self.trainee_slot}
+                    trainee_reason = (f"even-train: switch in weakest {trainee.species} "
+                                      f"L{trainee.level} for EXP")
         if trainee_action is not None:
             action, reason = trainee_action, trainee_reason
             self._trainee_attempted = True
@@ -1092,6 +1115,7 @@ class TrainSkill:
         self._grass_ticks = 0
         self._prev_tile: Optional[Tuple[int, int]] = None
         self._last_dir: Optional[str] = None
+        self._lead_swap_failed = False
 
     def _pick_map(self, ctx: SkillContext) -> Optional[str]:
         st = ctx.state
@@ -1278,25 +1302,43 @@ class TrainSkill:
         levels = [int(p.level) for p in st.party if not getattr(p, "is_egg", False)]
         trainee_level: Optional[int] = None
         if self.even:
+            from .ledger import even_party_state
             if len(levels) < 2:
                 return SkillOutcome("done", "single-mon party: nothing to even out", "train:even",
                                     progress=True, done=True)
-            hi, lo = max(levels), min(levels)
-            if hi - lo <= self.spread:
+            even_done, ref_level, weak_level = even_party_state(levels, self.spread)
+            if even_done:
                 return SkillOutcome(
                     "done",
-                    f"party levels even ({lo}..{hi}, spread {hi - lo} <= {self.spread})",
+                    f"bench levels even (ref {ref_level}, weakest {weak_level}, spread {ref_level - weak_level} <= {self.spread})",
                     "train:even", progress=True, done=True,
                 )
             healthy = [p for p in st.party if not getattr(p, "is_egg", False) and int(p.hp) > 0]
             if not healthy:
                 return SkillOutcome("blocked", "all party members fainted", "train:even:fainted",
                                     reason="party_fainted", required_state="heal")
-            # The weakest healthy member is the trainee; the battle branch switches it
-            # into safe wild fights to earn EXP (BattleSkill trainee_slot). No lead
-            # swap: overworld party-menu swaps are unreliable and the strong lead can
-            # finish the battle if the trainee goes down.
-            trainee_level = int(min(int(p.level) for p in healthy))
+            # The weakest healthy member is the trainee and must LEAD: BattleSkill's
+            # first-action lead split then switches to the strongest healthy mon so
+            # both participants get half the wild EXP and the trainee never takes a
+            # hit (switch actions resolve before moves).  The overworld party-menu
+            # swap is RAM-verified by party[0].pid; if it fails once, fall back to
+            # BattleSkill's low-HP switch-in without retrying the menu every tick.
+            weak = min(healthy, key=lambda p: (int(p.level), int(p.slot)))
+            trainee_level = int(weak.level)
+            weak_slot = int(weak.slot)
+            if weak_slot != 1 and not self._lead_swap_failed:
+                party_fsm = ctx.fsm("party")
+                swap = getattr(party_fsm, "swap_party_lead", None)
+                if callable(swap):
+                    res = swap(weak_slot)
+                    if getattr(res, "state", None) is not None:
+                        ctx.state = res.state
+                    if getattr(res, "ok", False):
+                        return SkillOutcome("running",
+                                            f"even-train: swapped {weak.species} L{trainee_level} into lead",
+                                            f"train:lead:{weak.species}", progress=True,
+                                            state=ctx.state)
+                    self._lead_swap_failed = True
         if not self.even and not self.evolve_for and levels and max(levels) >= self.level_target:
             return SkillOutcome("done", f"max party level {max(levels)} >= {self.level_target}", "train:level",
                                 progress=True, done=True)

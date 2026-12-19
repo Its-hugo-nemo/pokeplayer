@@ -42,6 +42,23 @@ def is_shiny(pid: int, otid: int) -> bool:
     return (((pid >> 16) ^ (pid & 0xFFFF) ^ (otid >> 16) ^ (otid & 0xFFFF)) & 0xFFFF) < 8
 
 
+def even_party_state(levels: Iterable[int], spread: int = 2) -> Tuple[bool, int, int]:
+    """(done, reference_level, weakest_level) for the even_party training goal.
+
+    The strongest member is the carry and is excluded from the reference, so the
+    starter's lead does not make the bench grind forever (merging everyone up to
+    the carry was ~10^4 kills at 50% EXP).  The bench is even when the weakest
+    member is within ``spread`` levels of the second-highest; a two-mon party
+    compares against its highest so the single bench mon still trains.  Egg
+    levels are the caller's job to exclude.
+    """
+    lv = sorted((int(x) for x in levels), reverse=True)
+    if len(lv) < 2:
+        return True, (lv[0] if lv else 0), (lv[0] if lv else 0)
+    ref = lv[1] if len(lv) >= 3 else lv[0]
+    return (ref - lv[-1] <= int(spread)), ref, lv[-1]
+
+
 class V10MemoryReader:
     """Extra RAM reads the shared v8 decoder does not expose."""
 
@@ -158,7 +175,7 @@ class ProgressLedger:
             has_pokedex=bool(state.progression.has_pokedex or _flag(flags, 0x829)),
             game_clear=_flag(flags, FLAG_SYS_GAME_CLEAR),
             party_species=[int(p.species_id) for p in state.party],
-            party_levels=[int(p.level) for p in state.party],
+            party_levels=[int(p.level) for p in state.party if not getattr(p, "is_egg", False)],
             owned_species=owned,
             seen_species=seen | owned,
             defeated_trainers=defeated,
@@ -278,11 +295,11 @@ class ProgressLedger:
                 "missing_count": len(required - self.owned_species),
             },
             "even_party": {
-                "done": (len(self.party_levels) < 2
-                         or (max(self.party_levels) - min(self.party_levels)) <= 2),
+                "done": even_party_state(self.party_levels)[0],
                 "progress": (
                     f"party levels {min(self.party_levels)}..{max(self.party_levels)} "
-                    f"(spread {max(self.party_levels) - min(self.party_levels)})"
+                    f"(bench ref {even_party_state(self.party_levels)[1]}, "
+                    f"weakest {even_party_state(self.party_levels)[2]})"
                     if self.party_levels else "no party levels"
                 ),
             },

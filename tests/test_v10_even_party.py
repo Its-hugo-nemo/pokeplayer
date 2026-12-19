@@ -63,16 +63,19 @@ def test_even_train_done_when_spread_within_two():
     assert "even" in out.detail
 
 
-def test_even_train_keeps_party_order_and_picks_weakest_map():
-    # No overworld party-menu lead swap (that FSM is unreliable); the battle branch
-    # switches the weakest member in for EXP instead.
+def test_even_train_swaps_weakest_into_lead_then_picks_map():
+    # The weakest healthy member is swapped into the lead (RAM-verified party
+    # menu) so BattleSkill's first-action lead split gives it half the EXP.
     st = make_state(map_name="CeruleanCity", party=_party())
     ctx = _ctx(st)
     skill = TrainSkill(1, even=True, spread=2)
     out = skill.step(ctx)
     assert out.status == "running"
-    assert ctx._fsms["party"].calls == []
-    assert st.party[0].species == "Wartortle"
+    assert ctx._fsms["party"].calls == [6]      # Jigglypuff L3 was in slot 6
+    assert st.party[0].species == "Jigglypuff"
+    out2 = skill.step(ctx)
+    assert out2.status == "running"
+    assert ctx._fsms["party"].calls == [6]      # already lead: no second swap
     assert skill._train_map is not None
     assert skill._map_reachable(ctx, st, skill._train_map)
 
@@ -111,7 +114,7 @@ def test_build_skill_passes_even_params():
     assert isinstance(sk, TrainSkill) and sk.even and sk.spread == 2
 
 
-def test_even_candidate_offered_first_only_for_even_focus_and_not_when_hurt():
+def test_even_candidate_offered_first_for_any_focus_and_not_when_hurt():
     st = make_state(map_name="CeruleanCity", party=_party())
     drv = FakeWorldDriver(WORLD, st)
     eng = EngineV10(bus=None, decoder=drv.decoder, driver=drv, world=WORLD)
@@ -119,10 +122,11 @@ def test_even_candidate_offered_first_only_for_even_focus_and_not_when_hurt():
     eng.memory = ModelMemory(goal_focus="even_party")
     cands, _blocked = eng._build_decision_candidates(st, ledger, "fp")
     assert cands and cands[0].key == "train(even=1,spread=2)"
-    # Other focuses do not get the even order.
-    eng.memory = ModelMemory(goal_focus="all_gym_badges")
-    cands2, _ = eng._build_decision_candidates(st, ledger, "fp")
-    assert all(c.key != "train(even=1,spread=2)" for c in cands2)
+    # The standing order must not depend on the commander's goal_focus (it was
+    # overwritten to beat_major_trainers live and the bench stopped levelling).
+    eng.memory = ModelMemory(goal_focus="beat_major_trainers")
+    cands2, _ = eng._build_decision_candidates(st, ledger, "fp2")
+    assert cands2 and cands2[0].key == "train(even=1,spread=2)"
     # A hurt party keeps the heal task first (even train waits).
     st.party[0].hp = 0
     eng.memory = ModelMemory(goal_focus="even_party")
@@ -140,3 +144,46 @@ def test_even_map_skips_maps_behind_one_way_ledges():
     assert pick is not None
     assert pick not in ("Route1", "Route2")
     assert skill._map_reachable(ctx, st, pick)
+
+
+class FakeBattleFSM:
+    def __init__(self, state):
+        self.state = state
+        self.switches = []
+
+    def execute_switch(self, slot, expected_mon=None):
+        from src.menu_fsms import MenuResult
+        self.switches.append(int(slot))
+        return MenuResult(True, "OK", f"switched to slot {slot}", self.state)
+
+
+def test_battle_first_action_switches_weak_lead_to_strongest_partner():
+    """Barrett's EXP split: weak lead stays a participant, switch resolves before
+    the enemy move, strongest partner finishes the battle -> 50/50 EXP."""
+    from src.v10.skills import BattleSkill
+    party = [
+        make_mon(slot=1, species_id=10, species="Caterpie", level=4, pid=5,
+                 moves=["Tackle"], move_ids=[33], pp=[35], max_pp=[35]),
+        make_mon(slot=2, species_id=8, species="Wartortle", level=30, pid=1),
+    ]
+    st = make_state(map_name="Route2", party=party)
+    st.ui_screen = "BATTLE_ACTION"
+    from src.contracts import LiveBattleState, VisibleEnemyBattler, VisibleEnemyTeamHUD
+    st.battle = LiveBattleState(
+        battle_type="WILD", is_double=False, active_own_slots=[1], own_battlers=[],
+        visible_enemies=[VisibleEnemyBattler(battler_idx=1, species_id=16, species="Pidgey",
+                                             level=5, hp_pct=100, status_code="OK")],
+        enemy_hud=VisibleEnemyTeamHUD(total_balls=1, healthy_balls=1),
+    )
+    drv = FakeWorldDriver(WORLD, st)
+    ctx = SkillContext(drv, WORLD, rom_ref=None)
+    ctx.state = st
+    ctx.ledger = ProgressLedger.from_state(st, WORLD, extra={})
+    ctx._fsms["battle"] = FakeBattleFSM(st)
+    skill = BattleSkill(trainee_slot=1)
+    out = skill.step(ctx)
+    assert ctx._fsms["battle"].switches == [2]
+    assert "lead split" in out.detail and "battle_switch" in out.detail
+    # Only the first action splits; later turns fight normally with the partner.
+    skill.turns = 1
+    assert skill._lead_split_done is True

@@ -18,7 +18,7 @@ WORLD = World.load()
 
 def test_route4_west_and_east_are_different_regions():
     west = WORLD.region_of("Route4", (11, 19))
-    east = WORLD.region_of("Route4", (107, 3))
+    east = WORLD.region_of("Route4", (107, 10))
     assert west is not None and east is not None and west != east
 
 
@@ -42,7 +42,10 @@ def test_region_route_same_region_is_empty_and_unknown_is_none():
     assert WORLD.find_region_route("Route4", (11, 19), "Route4", (12, 19)) == []
     assert WORLD.find_region_route("NoSuchMap", (1, 1), "Route4") is None
     assert WORLD.find_region_route("Route4", (11, 19), "NoSuchMap") is None
-    assert WORLD.find_region_route("Route4", (11, 19), "Route4", (107, 3)) is not None
+    # (107, 10) is the Cerulean-side land of Route 4; (107, 3) is the ledge strip
+    # whose only old connection crossed Cerulean City water (elevation 3 -> 1).
+    assert WORLD.find_region_route("Route4", (11, 19), "Route4", (107, 10)) is not None
+    assert WORLD.find_region_route("Route4", (11, 19), "Route4", (107, 3)) is None
 
 
 def test_navigator_from_route4_east_walks_to_right_border():

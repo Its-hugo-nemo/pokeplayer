@@ -48,6 +48,25 @@ def test_runtime_blocked_tiles_expire_and_restore_the_route():
     assert not w.blocked_tiles.get("MtMoon_B2F")
 
 
+def test_repeated_blocks_escalate_the_tile_ttl():
+    """A permanently refused tile must not be re-tried every 2 minutes."""
+    w = World(WORLD.pack)
+    now = [1000.0]
+    w._clock = lambda: now[0]
+    w.note_blocked("Route24", (6, 30))
+    assert w._blocked_ttl("Route24", (6, 30)) == w.BLOCKED_TILE_TTL_SEC
+    now[0] += w.BLOCKED_TILE_TTL_SEC + 1
+    w.note_blocked("Route24", (6, 30))          # blocked again after expiry
+    assert w._blocked_ttl("Route24", (6, 30)) == w.BLOCKED_TILE_TTL_SEC * 2
+    now[0] += w.BLOCKED_TILE_TTL_SEC * 2 - 1
+    assert (6, 30) in w.runtime_blocked_tiles("Route24")
+    for _ in range(10):
+        w.note_blocked("Route24", (6, 30))
+    assert w._blocked_ttl("Route24", (6, 30)) == w.BLOCKED_TILE_MAX_TTL_SEC
+    w.clear_blocked("Route24")
+    assert w._blocked_strikes.get("Route24") is None
+
+
 def test_navigate_self_heals_poisoned_route_before_failing():
     w = World(WORLD.pack)
     for tile in _CHAMBER_BLOCKS:

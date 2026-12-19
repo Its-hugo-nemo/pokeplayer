@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added / Fixed (P2a — FRLG elevation+water nav, even-party EXP split)
+- **Walkable grid now models the engine's elevation and water blocks (`tools/v10_extract_world.py`, `data/v10_world.json`, `src/v10/world.py`)**:
+  - Extracted per-map `elevation` rows (bits 12-15 of each layout block) and `water` rows (surfable metatile behaviors 0x10-0x13/0x15/0x1A/0x1B/0x50-0x53).
+  - `WorldMap.walkable` excludes water (collision 0 because Surf passes, but the bot has no Surf skill); `elevation_compatible` applies `IsElevationMismatchAt` (source 0 wildcard, destination 0/15 wildcard, else equal — source 15 is not a wildcard). Used in `_neighbors`, `border_dest`, and every route/region/reachability caller. Ledge jumps ignore elevation (ShouldJumpLedge precedes collision).
+  - Root cause: live Route24 water tiles are collision 0 / elevation 1; the bot walked RIGHT into x=6 for hours (428 blocked-walk lines since the last restart) and the commander kept offering unreachable tasks.
+  - `World.note_blocked` doubles a tile's block TTL per repeat strike (120s capped 1800s) so a permanently refused tile is not retried every 2 minutes.
+- **Even-party training: lead swap + first-action EXP split (`src/menu_fsms.py`, `src/v10/skills.py`, `src/v10/runner.py`, `src/v10/ledger.py`, `src/v10/commander.py`)**:
+  - Fixed `PartyMenuFSM.swap_party_lead`: the "Move to where?" prompt moves `gPartyMenu.slotId2`, not `slotId` (`PartyMenuActuator.navigate(use_slot2=True)`), the selection window is verified by its "Do what with this PKMN?" text, and the swap postcondition is `party[0].pid == target pid` polled through the slide animation without pressing B.
+  - `TrainSkill` swaps the weakest healthy non-egg member into the lead during even training; `BattleSkill` switches on the first action of a battle from that weak lead to the strongest healthy partner. FRLG orders switch actions before all moves, so the trainee never takes a hit, stays alive, and gets half the battle's EXP (Cmd_getexp counts HP>0 participants only).
+  - `train(even=1,spread=2)` is offered first whenever the bench is uneven, independent of `memory.goal_focus` (the commander had overwritten focus to beat_major_trainers and the bench stayed L4-8).
+  - `ledger.even_party_state`: carry (highest level) excluded; bench is even when weakest is within 2 levels of the second-highest (2-mon party compares against its highest). Eggs excluded from `party_levels`.
+- **Tests**: `tests/test_v10_elevation_nav.py` (Route24 replay of live blocked pairs, elevation decomp cases, Route4 water shortcut), `tests/test_v10_even_party.py` (lead swap, first-action split, focus-independent candidate), `tests/test_v10_blocked_self_heal.py` (strike TTL), updated `tests/test_menu_fsms.py` swap flow to the real slotId2 prompt.
+
 ### Added / Fixed (P1i — Cave Encounter Surface & Unlatched Task Pause)
 - **Cave/indoor encounter surface (`src/v10/world.py`, `src/v10/skills.py`)**:
   - Added `WorldMap.has_land_encounters`, `World.encounter_tiles(map_name)`, and `World.pick_encounter_targets(map_name, start, avoid=...)` (tall grass when present, otherwise passable `land_mons` floor tiles excluding warps, ledges, and static objects, respecting directed ledge reachability and visible NPC avoidance).
