@@ -719,7 +719,7 @@ class World:
                 p = None
                 if avoid:
                     p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps, avoid=avoid)
-                if p is None and fallback_without_avoid:
+                if p is None and (not avoid or fallback_without_avoid):
                     p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps)
                 if p is None:
                     continue

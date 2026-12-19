@@ -64,6 +64,12 @@ def test_path_to_adjacent_strict_avoid_refuses_occupied_warp_approach():
         avoid={(30, 12)}, fallback_without_avoid=False,
     )
     assert adj is None
+    # Empty avoid must still search normally in strict mode (used by warps).
+    adj2 = WORLD.path_to_adjacent(
+        "Route5", (32, 0), (31, 31), avoid_warps=True, allow_distance_2=False,
+        avoid=set(), fallback_without_avoid=False,
+    )
+    assert adj2 is not None
 
 
 def test_navigator_fails_fast_when_warp_approach_is_occupied():
