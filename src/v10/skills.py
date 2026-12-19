@@ -1089,15 +1089,16 @@ class QuestSkill:
             assert st is not None
             if abs(st.x - target[0]) + abs(st.y - target[1]) == 1:
                 face = _dir_between((st.x, st.y), target)
-                if st.facing != face:
-                    _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
-                    ctx.state = s2
-                    return SkillOutcome("running", f"facing Bill at {target}", "quest:bill:face",
-                                        progress=True, state=s2)
-                _, s2 = ctx.driver.tap_button("A", max_frames=45)
+                # The shared decoder's facing field can stay stale (DOWN) after
+                # turns; trust a real directional press to turn toward the NPC
+                # (the occupied tile blocks the step) then press A in one tick
+                # keyed by the talk itself, not by the decoded facing equality.
+                _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
                 ctx.state = s2
+                _, s3 = ctx.driver.tap_button("A", max_frames=45)
+                ctx.state = s3
                 return SkillOutcome("running", "talking to Bill", "quest:bill:talk",
-                                    progress=True, state=s2)
+                                    progress=True, state=s3)
             adj = ctx.world.path_to_adjacent(
                 self.COTTAGE, (st.x, st.y), target, avoid_warps=True,
                 avoid=avoid, fallback_without_avoid=False,
@@ -1116,13 +1117,13 @@ class QuestSkill:
         assert st is not None
         stand = self.COMPUTER_STAND
         if (st.x, st.y) == stand:
-            if st.facing != "UP":
-                _, s2 = ctx.driver.press_and_wait(["UP"], hold_frames=10, release_frames=6, max_frames=24)
-                ctx.state = s2
-                return SkillOutcome("running", "facing Bill's PC", "quest:pc:face", progress=True, state=s2)
-            _, s2 = ctx.driver.tap_button("A", max_frames=45)
+            # Press UP (turns; the sign wall blocks stepping) then A; do not
+            # wait on dec.facing, which can stay stale after a turn.
+            _, s2 = ctx.driver.press_and_wait(["UP"], hold_frames=10, release_frames=6, max_frames=24)
             ctx.state = s2
-            return SkillOutcome("running", "using Bill's PC", "quest:pc:use", progress=True, state=s2)
+            _, s3 = ctx.driver.tap_button("A", max_frames=45)
+            ctx.state = s3
+            return SkillOutcome("running", "using Bill's PC", "quest:pc:use", progress=True, state=s3)
         path = _path_avoiding(ctx.world, self.COTTAGE, (st.x, st.y), stand, avoid,
                               allow_goal_blocked=False, avoid_warps=True)
         if path is None:

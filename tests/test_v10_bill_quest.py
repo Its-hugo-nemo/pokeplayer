@@ -20,8 +20,8 @@ def test_bill_quest_talks_to_clefairy_at_sea_cottage():
     ctx.state = st
     out = QuestSkill("bill_ss_ticket").step(ctx)
     assert out.status == "running", out
-    assert "facing Bill" in out.detail
-    assert "press:RIGHT" in drv.actions
+    assert "talking to Bill" in out.detail
+    assert "press:RIGHT" in drv.actions and "tap:A" in drv.actions
 
 
 def test_bill_quest_talks_when_already_adjacent_and_facing():
@@ -46,7 +46,7 @@ def test_bill_quest_uses_pc_when_bill_is_in_teleporter():
     out = QuestSkill("bill_ss_ticket").step(ctx)
     assert out.status == "running", out
     assert "using Bill's PC" in out.detail
-    assert "tap:A" in drv.actions
+    assert "press:UP" in drv.actions and "tap:A" in drv.actions
 
 
 def test_bill_quest_completes_when_ticket_owned():
