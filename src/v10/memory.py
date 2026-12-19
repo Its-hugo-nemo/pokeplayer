@@ -588,6 +588,17 @@ def commander_digest(
         facts["full_party_catches_go_to_pc"] = True
     except Exception:
         pass
+    try:
+        ticket = any("ticket" in str(getattr(it, "name", "")).lower()
+                     for it in (getattr(state.bag, "key_items", None) or []))
+        facts["has_ss_ticket"] = ticket
+        if not ticket and "Cascade" in (getattr(getattr(state, "progression", None), "badges", None) or []):
+            facts["cerulean_south_exit"] = (
+                "Blocked by policeman until S.S. Ticket from Bill at Route25 Sea Cottage; "
+                "pick quest id=bill_ss_ticket to unlock Route5/Vermilion."
+            )
+    except Exception:
+        pass
 
     goals: Dict[str, Any] = {}
     try:

@@ -409,7 +409,8 @@ class NavigateSkill:
                     return _path_avoiding(world, cur_map, (st.x, st.y), warp_xy, avoid,
                                           allow_goal_blocked=True, avoid_warps=True)
                 adj = world.path_to_adjacent(cur_map, (st.x, st.y), warp_xy, avoid_warps=True,
-                                             allow_distance_2=False, avoid=avoid)
+                                             allow_distance_2=False, avoid=avoid,
+                                             fallback_without_avoid=False)
                 facing = adj[1] if adj is not None else None
                 return adj[0] if adj is not None else None
 
@@ -1021,6 +1022,114 @@ class ShopSkill:
         return SkillOutcome("failed", f"shop_buy {item_id} x{qty} failed: {res.detail}", f"shop:fail:{item_id}", state=res.state)
 
 
+class QuestSkill:
+    """Small deterministic story-quest runner (currently Bill's S.S. Ticket).
+
+    The Cerulean City map script parks the policeman on the House2 door approach
+    (30,12) (and Slowbro/Lass on the south path) until FLAG_GOT_SS_TICKET is set,
+    so Route5 is physically unreachable before Bill hands over the S.S. Ticket.
+    Bill's scene is a fixed three-step interaction: talk to Clefairy Bill at Sea
+    Cottage, run the PC while he is in the teleporter, then talk to Bill again.
+    Live visible_objects gfx ids are the stage signal; the S.S. Ticket key item is
+    the completion proof.
+    """
+
+    name = "quest"
+    max_steps_budget = 2000
+    COTTAGE = "Route25_SeaCottage"
+    CLEFAIRY_GFX = 113
+    BILL_GFX = 73
+    COMPUTER_SIGN = (4, 5)
+    COMPUTER_STAND = (4, 6)
+
+    def __init__(self, quest_id: str) -> None:
+        self.quest_id = str(quest_id)
+        self._nav: Optional[NavigateSkill] = None
+
+    @staticmethod
+    def _has_ticket(st: GameStateV2) -> bool:
+        try:
+            return any("ticket" in str(getattr(it, "name", "")).lower()
+                       for it in (st.bag.key_items or []))
+        except Exception:
+            return False
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        if self.quest_id != "bill_ss_ticket":
+            return SkillOutcome("failed", f"unknown quest {self.quest_id!r}", "quest:unknown")
+        if self._has_ticket(st):
+            return SkillOutcome("done", "S.S. Ticket obtained", "quest:bill:ticket", progress=True, done=True)
+        if st.in_battle:
+            return SkillOutcome("running", "battle interrupts quest", "quest:battle")
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "quest:ui")
+        if st.map_name != self.COTTAGE:
+            if self._nav is None or self._nav.target_map != self.COTTAGE:
+                self._nav = NavigateSkill(self.COTTAGE)
+            return self._nav.step(ctx)
+
+        avoid = _visible_object_avoid(st, ctx.world)
+        bill = None
+        for o in getattr(st, "visible_objects", None) or []:
+            if int(getattr(o, "gfx_id", 0) or 0) in (self.CLEFAIRY_GFX, self.BILL_GFX):
+                bill = o
+                break
+        if bill is not None:
+            target = (int(bill.x), int(bill.y))
+            st = ctx.state
+            assert st is not None
+            if abs(st.x - target[0]) + abs(st.y - target[1]) == 1:
+                face = _dir_between((st.x, st.y), target)
+                if st.facing != face:
+                    _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+                    ctx.state = s2
+                    return SkillOutcome("running", f"facing Bill at {target}", "quest:bill:face",
+                                        progress=True, state=s2)
+                _, s2 = ctx.driver.tap_button("A", max_frames=45)
+                ctx.state = s2
+                return SkillOutcome("running", "talking to Bill", "quest:bill:talk",
+                                    progress=True, state=s2)
+            adj = ctx.world.path_to_adjacent(
+                self.COTTAGE, (st.x, st.y), target, avoid_warps=True,
+                avoid=avoid, fallback_without_avoid=False,
+            )
+            if adj is None:
+                return SkillOutcome("failed", f"Bill at {target} unreachable on {self.COTTAGE}",
+                                    "quest:bill:nopath")
+            path, _face = adj
+            status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+            return SkillOutcome("running", f"walking to Bill: {detail}",
+                                f"quest:bill:walk:{st.x}:{st.y}",
+                                progress=status in ("ok", "map_changed"), state=ctx.state)
+
+        # No Bill/Clefairy visible: Bill is in the teleporter; use the PC sign.
+        st = ctx.state
+        assert st is not None
+        stand = self.COMPUTER_STAND
+        if (st.x, st.y) == stand:
+            if st.facing != "UP":
+                _, s2 = ctx.driver.press_and_wait(["UP"], hold_frames=10, release_frames=6, max_frames=24)
+                ctx.state = s2
+                return SkillOutcome("running", "facing Bill's PC", "quest:pc:face", progress=True, state=s2)
+            _, s2 = ctx.driver.tap_button("A", max_frames=45)
+            ctx.state = s2
+            return SkillOutcome("running", "using Bill's PC", "quest:pc:use", progress=True, state=s2)
+        path = _path_avoiding(ctx.world, self.COTTAGE, (st.x, st.y), stand, avoid,
+                              allow_goal_blocked=False, avoid_warps=True)
+        if path is None:
+            path = _path_avoiding(ctx.world, self.COTTAGE, (st.x, st.y), stand, set(),
+                                  allow_goal_blocked=False, avoid_warps=True)
+        if path is None:
+            return SkillOutcome("failed", f"Bill's PC stand {stand} unreachable on {self.COTTAGE}",
+                                "quest:pc:nopath")
+        status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+        return SkillOutcome("running", f"walking to Bill's PC: {detail}",
+                            f"quest:pc:walk:{st.x}:{st.y}",
+                            progress=status in ("ok", "map_changed"), state=ctx.state)
+
+
 class ChallengeSkill:
     name = "challenge"
     max_steps_budget = 500
@@ -1521,6 +1630,8 @@ def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLe
         return ChallengeSkill(int(p["trainer_id"]), str(p["map"]), str(p.get("kind", "gym")), int(p.get("order", 0)))
     if task.kind == "explore":
         return ExploreSkill(str(p["map"]))
+    if task.kind == "quest":
+        return QuestSkill(str(p.get("id", "")))
     if task.kind == "train":
         return TrainSkill(int(p.get("level_target", 1)), int(p.get("evolve_for", 0) or 0),
                           even=bool(int(p.get("even", 0) or 0)),

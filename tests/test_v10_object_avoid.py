@@ -54,3 +54,28 @@ def test_path_to_adjacent_avoid_falls_back_to_static():
     # Target tile surrounded by an avoided tile: fallback returns the static path.
     adj = WORLD.path_to_adjacent("Route4", (11, 19), (12, 5), avoid_warps=True, avoid={(12, 6)})
     assert adj is not None
+
+
+def test_path_to_adjacent_strict_avoid_refuses_occupied_warp_approach():
+    # Cerulean City House2 front door approach (30,12) is occupied by the
+    # policeman before the S.S. Ticket; a warp path must not fall back through it.
+    adj = WORLD.path_to_adjacent(
+        "CeruleanCity", (29, 12), (30, 11), avoid_warps=True, allow_distance_2=False,
+        avoid={(30, 12)}, fallback_without_avoid=False,
+    )
+    assert adj is None
+
+
+def test_navigator_fails_fast_when_warp_approach_is_occupied():
+    st = make_state(map_name="CeruleanCity", x=29, y=12, party=[make_mon(level=15)])
+    st.visible_objects = [
+        VisibleObject(object_id=1, x=30, y=12, facing="DOWN", gfx_id=60, kind="npc"),
+    ]
+    drv = LedgeRecordingDriver(WORLD, st)
+    ctx = SkillContext(drv, WORLD)
+    ctx.state = st
+    out = NavigateSkill("Route5").step(ctx)
+    assert out.status == "failed", out
+    assert out.action_key != "idle"
+    assert "warp (30, 11) unreachable" in out.detail or "unreachable" in out.detail
+    assert not any(a.startswith("walk:") for a in getattr(drv, "actions", [])), drv.actions

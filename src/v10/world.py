@@ -692,12 +692,17 @@ class World:
     def path_to_adjacent(self, map_name: str, start: Tuple[int, int], target: Tuple[int, int],
                          *, avoid_warps: bool = True,
                          allow_distance_2: bool = True,
-                         avoid: Optional[Set[Tuple[int, int]]] = None) -> Optional[Tuple[List[Tuple[int, int]], str]]:
+                         avoid: Optional[Set[Tuple[int, int]]] = None,
+                         fallback_without_avoid: bool = True) -> Optional[Tuple[List[Tuple[int, int]], str]]:
         """Path to a reachable tile next to ``target`` plus facing dir.
 
         Distance 2 is the fallback for counter NPCs (nurse, shop clerk).
         ``avoid`` tiles (visible NPC/object sprites from live RAM) are tried first;
-        if that blocks every approach the search falls back to the static map.
+        if that blocks every approach the search falls back to the static map
+        unless ``fallback_without_avoid`` is False. Warp approaches must pass
+        False: the fallback walks straight into a live NPC parked on the only
+        approach tile (Cerulean City House2 door blocked by the policeman before
+        the S.S. Ticket), producing a permanent ``blocked walking`` loop.
         """
         m = self.maps.get(map_name)
         if m is None:
@@ -714,7 +719,7 @@ class World:
                 p = None
                 if avoid:
                     p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps, avoid=avoid)
-                if p is None:
+                if p is None and fallback_without_avoid:
                     p = self.find_tile_path(map_name, start, (ax, ay), avoid_warps=avoid_warps)
                 if p is None:
                     continue

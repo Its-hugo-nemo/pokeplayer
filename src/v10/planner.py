@@ -44,6 +44,23 @@ class Task:
         return f"{self.kind} {p}".strip()
 
 
+def needs_bill_ss_ticket(state: GameStateV2) -> bool:
+    """True after the Cascade Badge when the S.S. Ticket is still missing.
+
+    The ticket is the key item Bill gives at Sea Cottage; Cerulean City's map
+    script blocks the Route5 exit with the policeman/Slowbro until it is held.
+    """
+    try:
+        if "Cascade" not in (getattr(state.progression, "badges", None) or []):
+            return False
+        if any("ticket" in str(getattr(it, "name", "")).lower()
+               for it in (state.bag.key_items or [])):
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def party_needs_healing(state: GameStateV2, ledger: Optional[ProgressLedger] = None) -> bool:
     if not state.party:
         return False
@@ -341,6 +358,12 @@ class Planner:
         if party_needs_healing(state, ledger):
             heal_map = self.world.heal_map_for(state.map_name or ledger.map_name)
             out.append(Task("heal", (("map", heal_map or ""),)))
+
+        # 1b. Story gate: Bill's S.S. Ticket opens Cerulean City's south exit
+        # (Route5/Vermilion); the map script parks the policeman on the door
+        # approach until the ticket is held.
+        if needs_bill_ss_ticket(state):
+            out.append(Task("quest", (("id", "bill_ss_ticket"),)))
 
         # 2. Campaign: next major fight, training to its level target first.
         nxt = self.next_major_fight(ledger)
