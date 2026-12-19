@@ -660,7 +660,7 @@ function renderStatus() {
   const at = v.atlas || {};
   const dex = v.dex || {};
   const llmStr = c.model
-    ? `${esc(c.model)} · ${Number(c.latency_ms || 0)}ms${c.goal_focus ? ' · focus ' + esc(c.goal_focus) : ''}`
+    ? `${esc(c.model)} · ${Number(c.latency_ms || 0)}ms${c.goal_focus ? ' · goal ' + esc(c.goal_focus) : ''}`
     : 'local model';
   document.getElementById('statusBar').innerHTML = `
     <span class="stat-chip">Version <b>v10</b></span>
@@ -718,11 +718,11 @@ function renderGoalsAndStrategy() {
   const goals = v.goals || {};
   const gids = Object.keys(goals);
   const gsEl = document.getElementById('goalStack');
-  document.getElementById('goalMeta').textContent = `${gids.length} goals · focus ${plan.goal_focus || '--'}`;
+  document.getElementById('goalMeta').textContent = `${gids.length} goals · active goal ${plan.goal_focus || '--'}`;
   let html = '';
   if (plan.goal_focus) {
     html += `<div class="goal-box prep">
-      <div class="goal-lvl">FOCUS · plan v${plan.plan_version || 0}</div>
+      <div class="goal-lvl">ACTIVE GOAL · plan v${plan.plan_version || 0}</div>
       <div class="goal-obj">${esc(plan.goal_focus)}</div>
       <div class="goal-meta">updated step #${plan.updated_step || 0}</div></div>`;
   }
