@@ -259,6 +259,12 @@ class World:
         # that the static pack cannot tell are present (e.g. the surviving Mt Moon
         # fossil in a 2-tile corridor). Paths avoid them until they expire.
         self.blocked_tiles: Dict[str, Set[Tuple[int, int]]] = {}
+        # Routed region edges (warp/border) proven unreachable because live/map
+        # objects block every local path to them (sleeping Snorlax, an NPC
+        # sealing a 1-tile corridor).  Temporarily removed from the region
+        # graph so the router picks another way round instead of failing the
+        # same edge forever.
+        self.banned_region_edges: Dict[Tuple, float] = {}
         self._blocked_at: Dict[str, Dict[Tuple[int, int], float]] = {}
         self._blocked_strikes: Dict[str, Dict[Tuple[int, int], int]] = {}
         self._clock = time.monotonic
@@ -780,6 +786,40 @@ class World:
             self._invalidate_region_caches()
         return dropped
 
+    ROUTE_EDGE_BAN_TTL_SEC = 300.0
+
+    def ban_region_edge(self, key: Tuple, ttl: Optional[float] = None) -> bool:
+        """Temporarily remove a routed (warp/border) edge from region planning.
+
+        Called when the local path to an edge is blocked by map objects (e.g.
+        the sleeping Snorlax on Route12 + an NPC in the only corridor): the
+        same edge would otherwise be chosen and fail forever.  Returns True if
+        the edge was newly banned.
+        """
+        if key in self.banned_region_edges:
+            return False
+        ttl_s = float(self.ROUTE_EDGE_BAN_TTL_SEC if ttl is None else ttl)
+        self.banned_region_edges[key] = float(self._clock()) + ttl_s
+        self._invalidate_region_caches()
+        return True
+
+    def unban_region_edge(self, key: Tuple) -> bool:
+        if self.banned_region_edges.pop(key, None) is not None:
+            self._invalidate_region_caches()
+            return True
+        return False
+
+    def _prune_banned_edges(self) -> int:
+        if not self.banned_region_edges:
+            return 0
+        now = float(self._clock())
+        dead = [k for k, exp in self.banned_region_edges.items() if exp <= now]
+        for k in dead:
+            self.banned_region_edges.pop(k, None)
+        if dead:
+            self._invalidate_region_caches()
+        return len(dead)
+
     def runtime_blocked_tiles(self, map_name: str) -> Set[Tuple[int, int]]:
         """Current (unexpired) runtime-blocking tiles on ``map_name``."""
         self._prune_blocked()
@@ -984,6 +1024,8 @@ class World:
             for c in m.connections:
                 for ex in self.border_exits(map_name, c.direction):
                     src_r = self.region_of(map_name, ex)
+                    if src_r is not None and (map_name, src_r, "border", c.direction) in self.banned_region_edges:
+                        continue
                     bd = self.border_dest(map_name, c.direction, ex)
                     if src_r is None or bd is None:
                         continue
@@ -997,6 +1039,8 @@ class World:
                     continue
                 src_r = self.region_of(map_name, (w.x, w.y))
                 if src_r is None:
+                    continue
+                if (map_name, src_r, "warp", (w.x, w.y)) in self.banned_region_edges:
                     continue
                 dest = self.warp_destination(map_name, w)
                 if dest is None or dest[1] is None:
@@ -1027,6 +1071,7 @@ class World:
         if from_xy is None:
             return None
         self._prune_blocked()
+        self._prune_banned_edges()
         key = (from_map, int(from_xy[0]), int(from_xy[1]), to_map,
                (int(to_xy[0]), int(to_xy[1])) if to_xy is not None else None)
         if key in self._region_route_cache:

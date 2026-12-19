@@ -136,6 +136,56 @@ def _clear_runtime_blocks(world: Any, map_name: str) -> bool:
     return False
 
 
+def _route_edge_key(edge: Any):
+    kind = getattr(edge, "kind", "")
+    if kind == "warp" and getattr(edge, "warp_xy", None) is not None:
+        return (edge.from_map, edge.from_region, "warp", tuple(edge.warp_xy))
+    if kind == "border":
+        return (edge.from_map, edge.from_region, "border", edge.direction)
+    return None
+
+
+def _ban_route_edge(world: Any, edge: Any) -> bool:
+    """Ban a routed warp/border edge whose local path is blocked by objects.
+
+    The region graph does not model most NPC/Snorlax tiles (they can move or be
+    defeated), so a route can keep choosing an edge whose corridor is sealed
+    (Route12 pocket behind Snorlax -> every heal/pc/nav task failed with
+    "warp (14,21) unreachable").  World.ban_region_edge remembers that for a
+    TTL and invalidates the route graph so the router picks another way round.
+    """
+    fn = getattr(world, "ban_region_edge", None)
+    if not callable(fn):
+        return False
+    key = _route_edge_key(edge)
+    if key is None:
+        return False
+    return bool(fn(key))
+
+
+def _try_reroute_after_ban(world: Any, edge: Any, cur_map: str, st: Any,
+                           target_map: str, target_xy: Any, depth: int):
+    """Ban a sealed edge ONLY if an alternative region route exists.
+
+    If no alternative exists the provisional ban is rolled back, leaving the
+    world clean for the next attempt (the obstacle may move) and preserving the
+    fast-fail message for callers/tests.  Returns True when the caller should
+    recurse into an alternate route.
+    """
+    key = _route_edge_key(edge)
+    if key is None or depth >= 12:
+        return False
+    if not _ban_route_edge(world, edge):
+        return False
+    alt = world.find_region_route(cur_map, (st.x, st.y), target_map, target_xy)
+    if alt is not None:
+        return True
+    unban = getattr(world, "unban_region_edge", None)
+    if callable(unban):
+        unban(key)
+    return False
+
+
 def _path_avoiding(world: Any, map_name: str, start: Tuple[int, int], goal: Tuple[int, int],
                    avoid: Set[Tuple[int, int]], *, allow_goal_blocked: bool = False,
                    avoid_warps: bool = False) -> Optional[List[Tuple[int, int]]]:
@@ -294,7 +344,7 @@ class NavigateSkill:
         self.target_xy = target_xy
         self.max_tiles_per_step = max_tiles_per_step
 
-    def step(self, ctx: SkillContext) -> SkillOutcome:
+    def step(self, ctx: SkillContext, _reroute_depth: int = 0) -> SkillOutcome:
         """Advance one navigation step toward the target map; postcondition: position or map advances along the static route, or the step is reported blocked."""
         st = ctx.state
         assert st is not None
@@ -363,6 +413,12 @@ class NavigateSkill:
                 avoid = _visible_object_avoid(st, ctx.world)
                 best = self._nearest_exit(world, cur_map, (st.x, st.y), exits, avoid=avoid)
             if best is None:
+                # Entering this border edge is sealed by map objects for the
+                # live avoid set (every exit tile unreachable).  Reroute around
+                # it when another region route exists; otherwise report fail.
+                if _try_reroute_after_ban(world, edge, cur_map, st, self.target_map,
+                                          self.target_xy, _reroute_depth):
+                    return self.step(ctx, _reroute_depth + 1)
                 rescue = _take_visible_fossil(ctx, st)
                 if rescue is not None:
                     return rescue
@@ -419,6 +475,13 @@ class NavigateSkill:
                 avoid = _visible_object_avoid(st, ctx.world)
                 path = _warp_path()
             if path is None:
+                # The routed warp's local approach is sealed by map objects
+                # (e.g. sleeping Snorlax + NPC in the only corridor).  If another
+                # region route exists, ban this edge and take the detour; if
+                # not, roll back and report the unreachable warp.
+                if _try_reroute_after_ban(world, edge, cur_map, st, self.target_map,
+                                          self.target_xy, _reroute_depth):
+                    return self.step(ctx, _reroute_depth + 1)
                 rescue = _take_visible_fossil(ctx, st)
                 if rescue is not None:
                     return rescue
