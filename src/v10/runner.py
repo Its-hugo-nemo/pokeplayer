@@ -27,6 +27,14 @@ from .skills import (
 from .world import World
 
 _CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")
+# Goal rotation: when the 30-minute cap expires, prefer the next unfinished
+# goal in this order that has an executable candidate.  Maintenance tasks
+# (heal/restock/shop/quest) stay available while the switch is pending.
+_GOAL_ROTATION_CYCLE = (
+    "even_party", "complete_pokedex", "all_gym_badges", "explore_world",
+    "beat_elite_four", "beat_major_trainers", "shiny",
+)
+_GOAL_ROTATION_NEUTRAL_KINDS = {"heal", "restock", "shop", "quest"}
 _CHOICE_TOKEN_RE = re.compile(
     r"\b(?:yes|no|buy|sell|learn|forget|delete|withdraw|deposit|nickname|switch|choose|which|about to use|will you)\b",
     re.IGNORECASE,
@@ -155,6 +163,11 @@ class EngineV10:
         self._decision_seq = 0                 # monotonic context version (per committed order)
         self._last_committed_key = ""
         self._commander_notes: List[str] = []  # patch errors fed back to the model
+        try:
+            if hasattr(self.memory, "ensure_goal_focus_clock") and self.memory.ensure_goal_focus_clock():
+                self.memory.save(self.state_dir)
+        except Exception:
+            pass
         self.commander_state: Dict[str, Any] = {}
         self.commander_history: Deque[Dict[str, Any]] = deque(maxlen=48)
         self._cmd_lock = threading.Lock()
@@ -999,6 +1012,36 @@ class EngineV10:
             if state.ui_screen != "OVERWORLD" or state.field_locked:
                 return self._advance_overworld_screen(state, ledger, state_fp)
 
+        # 2b. Hard 30-minute cap on the active goal.  Drop a running order that
+        # belongs to the expired goal when an alternative goal has an executable
+        # candidate, so the next commander call is forced to switch work.
+        if self.active_task is not None and self.memory is not None:
+            try:
+                now = time.time()
+                old_goal = str(getattr(self.memory, "goal_focus", "") or "")
+                if (
+                    old_goal
+                    and self.memory.goal_rotation_due(now)
+                    and goal_for_task(self.active_task) == old_goal
+                ):
+                    alt_cands, _alt_blocked = self._build_decision_candidates(state, ledger, state_fp)
+                    target = self._goal_rotation_target(alt_cands, ledger, old_goal)
+                    if target:
+                        self.record_outcome({
+                            "event": "goal_rotation",
+                            "from": old_goal, "to": target,
+                            "detail": f"30m goal cap reached on {old_goal}",
+                        })
+                        try:
+                            self._commander_log(
+                                f"[v10 goal] 30m cap reached on {old_goal}; switching to {target} "
+                                f"(dropping {self.active_task.key}, fail=False)")
+                        except Exception:
+                            pass
+                        self._drop_task(f"30m goal cap on {old_goal}; rotate to {target}", fail=False)
+            except Exception:
+                pass
+
         # 3. Stable overworld: task + skill step, single writer.
         if self.active_task is None or self.active_skill is None:
             chosen: Optional[Task] = None
@@ -1201,6 +1244,32 @@ class EngineV10:
                     if self._cmd_request_sig == sig and self._cmd_done_sig == sig:
                         self._cmd_done_sig = None
 
+    def _goal_rotation_target(self, candidates: List[Task], ledger: ProgressLedger,
+                              old_goal: str) -> str:
+        """Next unfinished goal in the rotation that has an executable candidate."""
+        avail: Set[str] = set()
+        for t in candidates:
+            g = goal_for_task(t)
+            if not g or g == old_goal:
+                continue
+            done = False
+            try:
+                done = bool(ledger.goals(self.world).get(g, {}).get("done"))
+            except Exception:
+                pass
+            if not done:
+                avail.add(g)
+        if not avail:
+            return ""
+        order = list(_GOAL_ROTATION_CYCLE)
+        if old_goal in order:
+            start = order.index(old_goal) + 1
+            order = order[start:] + order[:start]
+        for g in order:
+            if g in avail:
+                return g
+        return sorted(avail)[0]
+
     def _build_decision_candidates(self, state: GameStateV2, ledger: ProgressLedger,
                                    state_fp: str) -> Tuple[List[Task], Dict[str, str]]:
         """Executable task candidates + reasons for anything currently gated.
@@ -1267,6 +1336,20 @@ class EngineV10:
                     continue
             seen.add(t.key)
             out.append(t)
+        if self.memory is not None and self.memory.goal_rotation_due():
+            old_goal = str(getattr(self.memory, "goal_focus", "") or "")
+            target = self._goal_rotation_target(out, ledger, old_goal)
+            if target:
+                kept: List[Task] = []
+                for t in out:
+                    g = goal_for_task(t)
+                    if g == target:
+                        kept.append(t)
+                    elif (not g) and t.kind in _GOAL_ROTATION_NEUTRAL_KINDS:
+                        kept.append(t)
+                    else:
+                        blocked[t.key] = f"30m goal cap on {old_goal}; rotate to {target}"
+                out = kept
         return out, blocked
 
     def _loss_review_needed(self) -> bool:
@@ -1341,10 +1424,14 @@ class EngineV10:
                                    state: GameStateV2, ledger: ProgressLedger) -> None:
         patch_applied: Dict[str, Any] = {}
         patch_errors: List[str] = []
+        now = time.time()
+        rotation_due = bool(self.memory is not None and self.memory.goal_rotation_due(now))
+        old_focus = str(getattr(self.memory, "goal_focus", "") or "")
         if (not held) and self.memory is not None and isinstance(getattr(prop, "memory_patch", None), dict) and prop.memory_patch:
             try:
                 patch_applied, patch_errors = self.memory.apply_patch(
-                    prop.memory_patch, state=state, ledger=ledger, world=self.world, step=self.step_count)
+                    prop.memory_patch, state=state, ledger=ledger, world=self.world,
+                    step=self.step_count, now=now)
             except Exception as exc:
                 patch_errors = [f"apply_patch error: {type(exc).__name__}: {exc}"]
             if patch_errors:
@@ -1355,25 +1442,47 @@ class EngineV10:
                     self.memory.save(self.state_dir)
                 except Exception:
                     pass
-        if (not held) and self.memory is not None and "goal_focus" not in patch_applied:
-            # Goal focus must describe current work, not stay pinned to the
-            # initial campaign goal.  When the model didn't set it explicitly,
-            # follow the chosen task; explicit model choices still win.
+        if (not held) and self.memory is not None:
+            # Goal focus must describe current work.  Normally an explicit
+            # model goal_focus wins, and otherwise the chosen task mapping is
+            # used; when the 30-minute cap is due the chosen task's different
+            # goal is forced even if the model tried to keep the old focus.
+            # If the chosen order is neutral maintenance (restock/heal/quest),
+            # rotate the goal to the pending target now so the label cannot
+            # exceed the cap while that maintenance runs.
             try:
                 mapped = goal_for_task(chosen)
-                if mapped and mapped != self.memory.goal_focus:
-                    done = False
+                done = False
+                if mapped:
                     try:
                         done = bool(ledger.goals(self.world).get(mapped, {}).get("done"))
                     except Exception:
                         pass
-                    if not done:
-                        self.memory.goal_focus = mapped
-                        self.memory.goal_focus_step = int(self.step_count or 0)
-                        try:
-                            self.memory.save(self.state_dir)
-                        except Exception:
-                            pass
+                if rotation_due:
+                    target = ""
+                    if mapped and mapped != old_focus and not done:
+                        target = mapped
+                    else:
+                        patch_focus = str(patch_applied.get("goal_focus") or "")
+                        if patch_focus and patch_focus != old_focus:
+                            target = patch_focus
+                        else:
+                            target = self._goal_rotation_target(
+                                list(self._last_raw_candidates or []), ledger, old_focus)
+                    if target and target != self.memory.goal_focus:
+                        if self.memory.set_goal_focus(target, step=int(self.step_count or 0), now=now):
+                            try:
+                                self.memory.save(self.state_dir)
+                            except Exception:
+                                pass
+                else:
+                    set_from_task = bool(mapped and mapped != self.memory.goal_focus and not done)
+                    if set_from_task and "goal_focus" not in patch_applied:
+                        if self.memory.set_goal_focus(mapped, step=int(self.step_count or 0), now=now):
+                            try:
+                                self.memory.save(self.state_dir)
+                            except Exception:
+                                pass
             except Exception:
                 pass
         self._last_committed_key = chosen.key

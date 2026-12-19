@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -36,6 +37,8 @@ GOAL_IDS: Tuple[str, ...] = (
     "even_party",
     "shiny",
 )
+
+GOAL_FOCUS_MAX_SECONDS = 30 * 60  # hard cap: rotate the active goal every <=30 min
 
 MAX_LESSONS = 8
 MAX_TEAM_TARGETS = 4
@@ -114,6 +117,7 @@ class ModelMemory:
     plan_version: int = 0
     updated_step: int = 0
     goal_focus_step: int = 0
+    goal_focus_since: int = 0
     # code-owned macro progress tracker: task_key -> counters
     macro: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _next_lesson_id: int = 1
@@ -127,6 +131,7 @@ class ModelMemory:
             "plan_version": self.plan_version,
             "updated_step": self.updated_step,
             "goal_focus_step": self.goal_focus_step,
+            "goal_focus_since": self.goal_focus_since,
             "macro": self.macro,
             "next_lesson_id": self._next_lesson_id,
         }
@@ -140,6 +145,7 @@ class ModelMemory:
             plan_version=int(d.get("plan_version") or 0),
             updated_step=int(d.get("updated_step") or 0),
             goal_focus_step=int(d.get("goal_focus_step") or d.get("updated_step") or 0),
+            goal_focus_since=int(d.get("goal_focus_since") or 0),
             macro=dict(d.get("macro") or {}),
             _next_lesson_id=int(d.get("next_lesson_id") or 1),
         )
@@ -165,6 +171,33 @@ class ModelMemory:
             return cls.from_dict(json.loads(p.read_text()))
         except Exception:
             return cls()
+
+    def set_goal_focus(self, focus: str, *, step: int = 0,
+                       now: Optional[float] = None) -> bool:
+        """Set the active goal, starting the 30-minute clock on a real change."""
+        focus = str(focus or "").strip()
+        if focus == self.goal_focus:
+            return False
+        self.goal_focus = focus
+        self.goal_focus_step = int(step or 0)
+        self.goal_focus_since = int(now if now is not None else time.time())
+        return True
+
+    def ensure_goal_focus_clock(self, now: Optional[float] = None) -> bool:
+        """Initialize the clock for a legacy plan that predates goal_focus_since."""
+        if self.goal_focus and not self.goal_focus_since:
+            self.goal_focus_since = int(now if now is not None else time.time())
+            return True
+        return False
+
+    def goal_age_seconds(self, now: Optional[float] = None) -> int:
+        if not self.goal_focus or not self.goal_focus_since:
+            return 0
+        t = float(now if now is not None else time.time())
+        return max(0, int(t - int(self.goal_focus_since)))
+
+    def goal_rotation_due(self, now: Optional[float] = None) -> bool:
+        return bool(self.goal_focus) and self.goal_age_seconds(now) >= GOAL_FOCUS_MAX_SECONDS
 
     # ----- lessons: eviction / pruning ------------------------------------
     def _lesson_evicted(self, lesson: Dict[str, Any], ledger: Any, step: int) -> bool:
@@ -206,6 +239,7 @@ class ModelMemory:
         ledger: Any = None,
         world: Any = None,
         step: int = 0,
+        now: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], List[str]]:
         """Validate + apply a model `memory_patch`.  Atomic: any error rejects all.
 
@@ -384,9 +418,7 @@ class ModelMemory:
 
         applied: Dict[str, Any] = {}
         if new_focus is not None:
-            if new_focus != self.goal_focus:
-                self.goal_focus_step = int(step or 0)
-            self.goal_focus = new_focus
+            self.set_goal_focus(new_focus, step=int(step or 0), now=now)
             applied["goal_focus"] = new_focus
         if new_team is not None:
             self.team_plan = new_team
@@ -699,6 +731,9 @@ def commander_digest(
         "goal_focus": memory.goal_focus,
         "goal_focus_step": int(getattr(memory, "goal_focus_step", 0) or 0),
         "goal_focus_age_steps": max(0, int(step) - int(getattr(memory, "goal_focus_step", 0) or 0)) if step else 0,
+        "goal_focus_age_seconds": memory.goal_age_seconds(),
+        "goal_focus_max_seconds": GOAL_FOCUS_MAX_SECONDS,
+        "goal_rotation_due": memory.goal_rotation_due(),
         "team_plan": memory.team_plan,
         "lessons": [
             {"id": int(l.get("id", 0) or 0), "text": str(l.get("text", ""))[:LESSON_TEXT_MAX],
