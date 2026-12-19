@@ -128,3 +128,15 @@ def test_even_candidate_offered_first_only_for_even_focus_and_not_when_hurt():
     eng.memory = ModelMemory(goal_focus="even_party")
     cands3, _ = eng._build_decision_candidates(st, ledger, "fp1")
     assert cands3 and cands3[0].kind == "heal"
+
+
+def test_even_map_skips_maps_behind_one_way_ledges():
+    # Route4 is one-way west->east: standing on its Cerulean-side segment, the
+    # map graph can reach Route1/Route2 via a warp that is not locally walkable.
+    st = make_state(map_name="Route4", x=107, y=12, party=_party())
+    ctx = _ctx(st)
+    skill = TrainSkill(1, even=True, spread=2)
+    pick = skill._pick_even_map(ctx, 3)
+    assert pick is not None
+    assert pick not in ("Route1", "Route2")
+    assert skill._map_reachable(ctx, st, pick)

@@ -1157,18 +1157,66 @@ class TrainSkill:
                 mild.append(row)
             else:
                 rough.append(row)
-        pool = good or safe or mild
-        if pool:
-            pick = min(pool, key=lambda r: (r[0], r[1], abs(r[2] - trainee_level), r[3]))
-        else:
-            # Nothing level-appropriate is reachable: take the weakest reachable
-            # grass so the trainee still makes progress instead of failing.
-            rough.sort(key=lambda r: (r[2], r[1], r[3]))
-            if not rough:
-                return None
-            pick = rough[0]
-        self._train_map = pick[3]
+        # Map-level distance ignores one-way ledges (Route4 is one-way east), so
+        # verify the first hop of the region route is really walkable from here
+        # before offering a grass map.
+        picked_name: Optional[str] = None
+        for pool in (good, safe, mild, rough):
+            reachable: List[Tuple[int, int, int, str]] = []
+            for row in pool:
+                if self._map_reachable(ctx, st, row[3]):
+                    reachable.append(row)
+            if reachable:
+                if pool is rough:
+                    picked_name = min(reachable, key=lambda r: (r[2], r[1], r[3]))[3]
+                else:
+                    picked_name = min(reachable, key=lambda r: (r[0], r[1], abs(r[2] - trainee_level), r[3]))[3]
+                break
+        if picked_name is None:
+            return None
+        self._train_map = picked_name
         return self._train_map
+
+    def _map_reachable(self, ctx: SkillContext, st: "GameStateV2", name: str) -> bool:
+        """True when the region route's first hop is locally walkable from (st.x, st.y)."""
+        if name == st.map_name:
+            return True
+        cache = getattr(self, "_reach_cache", None)
+        if cache is None:
+            cache = {}
+            self._reach_cache = cache
+        key = (st.map_name, int(st.x), int(st.y), name)
+        if key in cache:
+            return cache[key]
+        world = ctx.world
+        ok = False
+        try:
+            route = world.find_region_route(st.map_name, (int(st.x), int(st.y)), name, None)
+            if route is not None:
+                if not route:
+                    ok = True
+                else:
+                    edge = route[0]
+                    if edge.kind == "warp" and edge.warp_xy is not None:
+                        ok = _path_avoiding(
+                            world, st.map_name, (int(st.x), int(st.y)), edge.warp_xy,
+                            set(), allow_goal_blocked=True, avoid_warps=True,
+                        ) is not None
+                    elif edge.kind == "border":
+                        exits = [ex for ex in world.border_exits(st.map_name, edge.direction)
+                                 if world.region_of(st.map_name, ex) == edge.from_region]
+                        if exits:
+                            ok = any(
+                                _path_avoiding(world, st.map_name, (int(st.x), int(st.y)), ex,
+                                               set(), allow_goal_blocked=False, avoid_warps=True) is not None
+                                for ex in exits
+                            )
+                    else:
+                        ok = True
+        except Exception:
+            ok = False
+        cache[key] = ok
+        return ok
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
         """Advance training; postcondition: party EXP/level rises or the active battle takes over the step."""
