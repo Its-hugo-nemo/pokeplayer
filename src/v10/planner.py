@@ -496,6 +496,16 @@ class Planner:
                                               ("evolve_for", int(info["evolve_for"])))))
                 else:
                     out.append(Task("catch", (("map", m), ("species_id", int(sid)))))
+        # 6. Progression-quest priority: while HM Cut is missing the S.S. Anne
+        # quest is the only actionable non-maintenance order; once Cut is known,
+        # any reachable cut_tree candidate suppresses grinding (train/catch/
+        # explore/challenge/pc_swap) so the bot cuts the trees sealing Vermilion
+        # Gym and Route9 before farming levels or roaming.
+        _unlock = {"heal", "restock", "quest", "cut_tree"}
+        if needs_hm_cut(state):
+            out = [t for t in out if t.kind in _unlock]
+        elif any(t.kind == "cut_tree" for t in out):
+            out = [t for t in out if t.kind in _unlock]
         return out
 
     def next_task(self, state: GameStateV2, ledger: ProgressLedger,
