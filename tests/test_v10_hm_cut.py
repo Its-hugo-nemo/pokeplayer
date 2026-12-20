@@ -71,3 +71,13 @@ def test_quest_hm_cut_completes_when_party_knows_cut_and_build_skill():
     ctx.state = st_no
     out0 = CutTreeSkill("VermilionCity", 19, 24).step(ctx)
     assert out0.status == "failed" and out0.reason == "cut_move"
+
+
+def test_decorative_zero_script_pack_object_on_warp_tile_not_avoided():
+    """SSAnne_2F_Corridor (30,2) is the CaptainsOffice warp with a scenery
+    object (script 0x0) on it; the avoid set must not seal the warp."""
+    from src.v10.skills import _visible_object_avoid
+    w = World.load()
+    st = _state(map_name="SSAnne_2F_Corridor", x=2, y=2)
+    avoid = _visible_object_avoid(st, w)
+    assert (30, 2) not in avoid

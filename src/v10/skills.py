@@ -98,6 +98,11 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
                 continue
             if (int(ox), int(oy)) in fossil_tiles:
                 continue
+            # Decorative '0x0' pack objects sit ON warp tiles (e.g. the
+            # SSAnne_2F_Corridor captains-office door at (30,2)): they are
+            # scenery, not blockers; avoiding them sealed the warp forever.
+            if str(getattr(o, "script", "") or "").strip().lower() in ("", "0x0", "0x00", "null", "0", "-1"):
+                continue
             if "CutTree" in str(getattr(o, "script", "") or "") and (
                 str(map_name), int(ox), int(oy)
             ) in getattr(world, "cut_trees", set()):
