@@ -161,11 +161,6 @@ class EngineV10:
         # commander object (src/v10/commander.py) turns a digest into a Proposal.
         self.commander = commander
         self.memory: ModelMemory = memory if memory is not None else ModelMemory.load(self.state_dir)
-        try:
-            if self.state_dir:
-                self.world.attach_cut_tree_store(self.state_dir / "cut_trees.json")
-        except Exception:
-            pass
         self._commander_threaded = bool(commander_threaded and commander is not None)
         self._commander_wait_sec = float(commander_wait_sec)
         self._commander_publish_every = max(1, int(commander_publish_every))
@@ -1029,6 +1024,10 @@ class EngineV10:
         self.ctx.state = state
         try:
             self.world.set_state_locks(state)
+            try:
+                self.world.sync_cut_tree_visit(str(getattr(state, 'map_name', '') or ''))
+            except Exception:
+                pass
         except Exception:
             pass
         self.ctx.ledger = ledger
@@ -1421,7 +1420,7 @@ class EngineV10:
             # While the HM Cut quest or a reachable cut_tree is offered, do not
             # inject the standing even-train candidate: the unlock must be picked
             # first (planner already dropped its own grind candidates).
-            if any(t.kind == "cut_tree" or (t.kind == "quest" and t.param_dict.get("id") == "hm_cut") for t in cands):
+            if any(t.kind == "quest" and t.param_dict.get("id") == "hm_cut" for t in cands):
                 cands = [t for t in cands if not (t.kind == "train" and t.param_dict.get("even") == 1)]
         except Exception:
             pass
@@ -1452,6 +1451,14 @@ class EngineV10:
                     else:
                         kept.append(t)
                 out = kept
+        # Progression-unlock priority (after guard/cooldown filtering): when an
+        # HM Cut quest or cut_tree is actually executable now, lead with it and
+        # hide grinding so the bot unlocks first.  If every unlock candidate is
+        # blocked/paused, keep the normal candidate list (never idle with no goal).
+        unlock = [t for t in out if t.kind == "cut_tree" or (t.kind == "quest" and t.param_dict.get("id") == "hm_cut")]
+        if unlock:
+            maint = [t for t in out if t.kind in ("heal", "restock")]
+            out = unlock + [t for t in maint if t not in unlock]
         return out, blocked
 
     def _loss_review_needed(self) -> bool:

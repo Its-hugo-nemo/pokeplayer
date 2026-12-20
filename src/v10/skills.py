@@ -1388,8 +1388,23 @@ class CutTreeSkill:
         if st.ui_screen != "OVERWORLD" or st.field_locked:
             return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "cut:ui", state=st)
         if st.map_name != self.map_name:
-            if self._nav is None or self._nav.target_map != self.map_name:
-                self._nav = NavigateSkill(self.map_name)
+            # Navigate to an adjacent tile that is reachable from here (the
+            # target map may span several regions split by one-way ledges or
+            # cut trees); fall back to the bare map when none is found.
+            approach = None
+            m = world.map(self.map_name)
+            if m is not None:
+                for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                    ax, ay = self.tree[0] + dx, self.tree[1] + dy
+                    if not m.walkable(ax, ay):
+                        continue
+                    if world.find_region_route(st.map_name, (int(st.x), int(st.y)),
+                                               self.map_name, (ax, ay)) is not None:
+                        approach = (ax, ay)
+                        break
+            if (self._nav is None or self._nav.target_map != self.map_name
+                    or getattr(self._nav, "target_xy", None) != approach):
+                self._nav = NavigateSkill(self.map_name, target_xy=approach)
             return self._nav.step(ctx)
         dist = abs(int(st.x) - self.tree[0]) + abs(int(st.y) - self.tree[1])
         if dist == 1:

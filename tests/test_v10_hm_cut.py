@@ -22,18 +22,17 @@ def test_world_mark_cut_tree_opens_vermilion_gym_path_and_persists(tmp_path):
     # Vermilion Gym is sealed by a CutTree at (19,24) on a one-tile corridor.
     assert (19, 24) in w.static_object_tiles("VermilionCity")
     assert w.find_region_route("VermilionCity", (15, 6), "VermilionCity_Gym") is None
-    w.attach_cut_tree_store(tmp_path / "cut_trees.json")
-    # engine must not treat it as a wall once cut
-    w.cut_trees.add(("VermilionCity", 19, 24))
-    w._apply_cut_tree_caches()
+    w.sync_cut_tree_visit("VermilionCity")
+    # engine must not treat it as a wall once cut on the current visit
+    w.mark_cut_tree("VermilionCity", (19, 24))
+    assert w.is_cut_tree("VermilionCity", (19, 24))
     assert (19, 24) not in w.static_object_tiles("VermilionCity")
     assert w.find_region_route("VermilionCity", (15, 6), "VermilionCity_Gym") is not None
-    # mark_cut_tree persists; a fresh world loading the store is still open
-    w.mark_cut_tree("VermilionCity", (19, 24))
-    w2 = World.load()
-    w2.attach_cut_tree_store(tmp_path / "cut_trees.json")
-    assert w2.is_cut_tree("VermilionCity", (19, 24))
-    assert (19, 24) not in w2.static_object_tiles("VermilionCity")
+    w.sync_cut_tree_visit("VermilionCity")  # still the same visit: stays cut
+    assert w.is_cut_tree("VermilionCity", (19, 24))
+    w.sync_cut_tree_visit("Route9")  # leaving the map clears it (trees regrow)
+    assert not w.is_cut_tree("VermilionCity", (19, 24))
+    assert (19, 24) in w.static_object_tiles("VermilionCity")
 
 
 def test_planner_offers_hm_cut_before_cut_and_cut_tree_after_cut():

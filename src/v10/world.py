@@ -275,6 +275,7 @@ class World:
         # <state_dir>/cut_trees.json by the engine so a restart keeps them open).
         self.cut_trees: Set[Tuple[str, int, int]] = set()
         self._cut_store: Optional[Path] = None
+        self._cut_visit_map: Optional[str] = None
         self._blocked_at: Dict[str, Dict[Tuple[int, int], float]] = {}
         self._blocked_strikes: Dict[str, Dict[Tuple[int, int], int]] = {}
         self._clock = time.monotonic
@@ -915,6 +916,21 @@ class World:
         self._static_object_cache[str(map_name)] = tiles
         return tiles
 
+    def sync_cut_tree_visit(self, map_name: str) -> None:
+        """Cut trees are temporary in FRLG: they regrow when the map reloads.
+
+        Keep ``cut_trees`` only for the current map visit (cleared whenever the
+        player enters another map).  Persisting cuts across visits made routing
+        think a regrown tree was open forever (Route9 (2,8) blocked, Cerulean
+        garden exit (26,32) sealed on reload — the bot idled with no tasks).
+        """
+        if getattr(self, "_cut_visit_map", None) == str(map_name):
+            return
+        self._cut_visit_map = str(map_name)
+        if self.cut_trees:
+            self.cut_trees.clear()
+            self._apply_cut_tree_caches()
+
     def attach_cut_tree_store(self, path: Any) -> None:
         """Load persisted cut-tree tiles from JSON and persist future cuts there."""
         try:
@@ -946,13 +962,6 @@ class World:
         if key not in self.cut_trees:
             self.cut_trees.add(key)
             self._apply_cut_tree_caches()
-        if self._cut_store is not None:
-            try:
-                import json as _json
-                self._cut_store.parent.mkdir(parents=True, exist_ok=True)
-                self._cut_store.write_text(_json.dumps(sorted([list(k) for k in self.cut_trees])))
-            except Exception:
-                pass
 
     def is_cut_tree(self, map_name: str, xy: Tuple[int, int]) -> bool:
         return (str(map_name), int(xy[0]), int(xy[1])) in self.cut_trees
