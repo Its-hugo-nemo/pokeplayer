@@ -560,8 +560,16 @@ class BagMenuFSM:
             btn = "DOWN" if st.start_menu_cursor < target_row else "UP"
             prev_c = st.start_menu_cursor
             _, st = self.driver.tap_button(btn, predicate=lambda s, p=prev_c: s.start_menu_cursor != p, max_frames=24)
-        ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=90)
-        return MenuResult(ok, "OK" if ok else "FAILED", "Opened overworld BAG_MENU." if ok else "Failed to open bag.", st)
+        st = self.driver.decoder.read_state()
+        for _ in range(4):
+            ok, st = self.driver.tap_button("A", predicate=lambda s: s.ui_screen == "BAG_MENU", max_frames=90)
+            if ok or st.ui_screen == "BAG_MENU":
+                return MenuResult(True, "OK", "Opened overworld BAG_MENU.", st)
+            if st.ui_screen != "START_MENU":
+                break
+            # A dropped on the Start menu row: settle briefly and press again.
+            st = self.driver.decoder.read_state()
+        return MenuResult(False, "FAILED", "Failed to open bag.", st)
 
     @staticmethod
     def _battle_dpad_to(cur: int, target: int) -> str:
@@ -723,13 +731,16 @@ class BagMenuFSM:
             p_idx = 3 if pocket == "tm_case" else 4
             for _ in range(6):
                 st = self.driver.decoder.read_state()
-                if pocket == "tm_case" and st.bag.tm_case_open:
+                if pocket == "tm_case" and st.ui_screen == "OTHER_MENU" and not st.bag.tm_case_open:
+                    break
+                if pocket == "tm_case" and st.ui_screen == "OTHER_MENU":
+                    # TM Case list (CB2 outside the bag menu callbacks) is up.
                     break
                 if pocket == "berry_pouch" and st.bag.active_pocket == 4:
                     break
                 _, st = self.driver.tap_button("A", max_frames=45)
             st = self.driver.decoder.read_state()
-            if pocket == "tm_case" and not st.bag.tm_case_open:
+            if pocket == "tm_case" and st.ui_screen != "OTHER_MENU":
                 return MenuResult(False, "FAILED", "TM Case did not open from Key Items.", st)
             sel_i = self._select_item_in_pocket(p_idx, item_id)
             if not sel_i.ok:
