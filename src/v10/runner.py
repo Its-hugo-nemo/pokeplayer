@@ -583,6 +583,23 @@ class EngineV10:
         # skill owns it between ticks, and mashing A just opens submenus /
         # re-selects the mon forever.  B always backs out of the party menu.
         if state.ui_screen == "PARTY_MENU" and not state.in_battle:
+            dlg = (state.dialogue or "").lower()
+            if any(k in dlg for k in ("want", "learn the move", "four moves", "should a move be deleted", "which move should be forgotten")):
+                # Leftover overworld TM/HM learn YES/NO prompt from a resumed save:
+                # A accepts YES / advances the message toward the forget screen.
+                _, st = self.driver.tap_button("A", max_frames=35)
+                changed = (st.ui_screen, (st.dialogue or "")) != (state.ui_screen, (state.dialogue or ""))
+                return self._tick_tail(st, "done" if changed else "running",
+                                       f"learn prompt -> {st.ui_screen}", "overworld_screen",
+                                       action_key="learn:party_prompt", progress=changed,
+                                       extra_checkpoint=False)
+            if "stop trying to teach" in dlg:
+                _, st = self.driver.tap_button("B", max_frames=45)
+                changed = (st.ui_screen, (st.dialogue or "")) != (state.ui_screen, (state.dialogue or ""))
+                return self._tick_tail(st, "done" if changed else "running",
+                                       f"stop-learn prompt -> {st.ui_screen}", "overworld_screen",
+                                       action_key="learn:stop_prompt", progress=changed,
+                                       extra_checkpoint=False)
             st = state
             for _ in range(6):
                 if st.ui_screen == "OVERWORLD" and not st.field_locked:
@@ -592,6 +609,34 @@ class EngineV10:
             return self._tick_tail(st, "done" if ok else "running",
                                    f"left stray party menu -> {st.ui_screen}", "menu",
                                    action_key="close:PARTY_MENU", progress=ok,
+                                   extra_checkpoint=False)
+        if state.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT") and not state.in_battle:
+            # Stray overworld TM/HM forget screen (resumed mid item use): replace
+            # slot 1 with the waited move, then B/A out until the overworld unlocks.
+            from ..menu_fsms import MoveLearnFSM
+            res = MoveLearnFSM(self.driver).decide("replace", 1)
+            st = res.state
+            for _ in range(50):
+                st = self.driver.decoder.read_state()
+                if (st.ui_screen == "OVERWORLD" and not st.field_locked) or st.ui_screen == "EVOLUTION":
+                    break
+                if st.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT"):
+                    _, st = self.driver.tap_button("A", max_frames=45) if st.ui_screen == "MOVE_LEARN_PROMPT" else self.driver.tap_button("B", max_frames=45)
+                    continue
+                if st.ui_screen == "PARTY_MENU" and not st.dialogue:
+                    _, st = self.driver.tap_button("B", max_frames=60)
+                elif st.dialogue or (st.ui_screen == "OVERWORLD" and st.field_locked):
+                    _, st = self.driver.tap_button("A", max_frames=45)
+                else:
+                    _, st = self.driver.tap_button("B", max_frames=45)
+                try:
+                    self.driver.wait_until(lambda s: s.ui_screen == "OVERWORLD" and not s.field_locked, max_frames=45)
+                except Exception:
+                    pass
+            ok = st.ui_screen == "OVERWORLD" and not st.field_locked
+            return self._tick_tail(st, "done" if (res.ok or ok) else "running",
+                                   f"forget move screen -> {st.ui_screen}", "overworld_screen",
+                                   action_key="learn:forget_screen", progress=ok,
                                    extra_checkpoint=False)
         # Field locked / dialogue / prompt screens in the overworld.
         if state.ui_screen != "OVERWORLD" or state.field_locked:

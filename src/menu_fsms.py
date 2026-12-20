@@ -778,35 +778,56 @@ class BagMenuFSM:
         # YES = A) then opens the move-forget summary screen; replace the chosen
         # slot with MoveLearnFSM so the new HM move is really learned.
         if replace_move_slot in (1, 2, 3, 4) and not st.in_battle:
-            for _ in range(8):
+            def _settled(s: GameStateV2) -> bool:
+                if s.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT"):
+                    return True
+                return s.ui_screen == "OVERWORLD" and not s.field_locked and not s.dialogue
+
+            # FRLG overworld TM/HM with 4 moves: the "Should a move be deleted
+            # and replaced...?" YES/NO prompt renders inside PARTY_MENU with the
+            # dialogue set (not a distinct learn UI).  Accept YES with A, advance
+            # the "Which move should be forgotten?" message, wait for the forget
+            # summary (MOVE_LEARN) to fade in, then replace the chosen slot.
+            for _ in range(28):
                 st = self.driver.decoder.read_state()
-                if st.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT"):
+                if st.in_battle or _settled(st):
                     break
-                if st.ui_screen == "OVERWORLD" and not st.field_locked and not st.dialogue:
-                    break
-                _, st = self.driver.tap_button("A", max_frames=45)
-                st = self.driver.decoder.read_state()
+                dlg = (st.dialogue or "").lower()
+                if st.ui_screen == "PARTY_MENU" and not dlg:
+                    _, st = self.driver.tap_button("B", max_frames=60)
+                    continue
+                if "stop trying to teach" in dlg:
+                    _, st = self.driver.tap_button("B", max_frames=45)
+                else:
+                    _, st = self.driver.tap_button("A", max_frames=35)
+                try:
+                    self.driver.wait_until(_settled, max_frames=95)
+                except Exception:
+                    pass
+            st = self.driver.decoder.read_state()
             if st.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT"):
                 mres = MoveLearnFSM(self.driver).decide("replace", int(replace_move_slot))
                 if not mres.ok:
                     return mres
                 st = mres.state
-                # Finish the item-use UI: Acknowledge the "learned/forgot" messages,
-                # then B out of any submenu / party menu until OVERWORLD is unlocked.
-                # Without this the generic overworld-screen handler toggled
-                # PARTY_MENU <-> OTHER_MENU forever after the move was learned.
-                for _ in range(40):
+                # Finish the item-use UI: Acknowledge the "forgot / learned"
+                # messages, then B out of any menu / party menu until OVERWORLD.
+                for _ in range(70):
                     st = self.driver.decoder.read_state()
                     if st.ui_screen == "OVERWORLD" and not st.field_locked:
                         break
                     if st.ui_screen == "EVOLUTION":
                         return MenuResult(True, "EVOLUTION_STARTED", "Evolution scene triggered; B-unwind suppressed.", st)
-                    if st.ui_screen == "MOVE_LEARN" and not st.dialogue:
-                        break
-                    if st.dialogue or (st.ui_screen == "OVERWORLD" and st.field_locked):
+                    if st.ui_screen == "PARTY_MENU" and not st.dialogue:
+                        _, st = self.driver.tap_button("B", max_frames=60)
+                    elif st.dialogue or (st.ui_screen == "OVERWORLD" and st.field_locked):
                         _, st = self.driver.tap_button("A", max_frames=45)
                     else:
                         _, st = self.driver.tap_button("B", max_frames=45)
+                    try:
+                        self.driver.wait_until(lambda s: s.ui_screen == "OVERWORLD" and not s.field_locked, max_frames=45)
+                    except Exception:
+                        pass
 
         # CRITICAL EVOLUTION STONE GUARD: NEVER press B if evolution scene started!
         if st.ui_screen == "EVOLUTION":
