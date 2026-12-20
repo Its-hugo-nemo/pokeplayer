@@ -578,6 +578,21 @@ class EngineV10:
             ok = st.ui_screen not in _CLOSE_MENU_SCREENS
             return self._tick_tail(st, "done" if ok else "failed", f"closed {state.ui_screen} -> {st.ui_screen}",
                                    "menu", action_key=f"close:{state.ui_screen}", progress=ok, extra_checkpoint=False)
+        # A stray Pokémon party menu in the overworld (e.g. resumed save state
+        # after an HM/TM item-use flow, prompt "Teach which POKéMON?"): no
+        # skill owns it between ticks, and mashing A just opens submenus /
+        # re-selects the mon forever.  B always backs out of the party menu.
+        if state.ui_screen == "PARTY_MENU" and not state.in_battle:
+            st = state
+            for _ in range(6):
+                if st.ui_screen == "OVERWORLD" and not st.field_locked:
+                    break
+                _, st = self.driver.tap_button("B", max_frames=60)
+            ok = st.ui_screen == "OVERWORLD" and not st.field_locked
+            return self._tick_tail(st, "done" if ok else "running",
+                                   f"left stray party menu -> {st.ui_screen}", "menu",
+                                   action_key="close:PARTY_MENU", progress=ok,
+                                   extra_checkpoint=False)
         # Field locked / dialogue / prompt screens in the overworld.
         if state.ui_screen != "OVERWORLD" or state.field_locked:
             # A leftover Bill's PC menu/text with no PC skill owning it (e.g.
