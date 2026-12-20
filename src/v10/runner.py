@@ -161,6 +161,11 @@ class EngineV10:
         # commander object (src/v10/commander.py) turns a digest into a Proposal.
         self.commander = commander
         self.memory: ModelMemory = memory if memory is not None else ModelMemory.load(self.state_dir)
+        try:
+            if self.state_dir:
+                self.world.attach_cut_tree_store(self.state_dir / "cut_trees.json")
+        except Exception:
+            pass
         self._commander_threaded = bool(commander_threaded and commander is not None)
         self._commander_wait_sec = float(commander_wait_sec)
         self._commander_publish_every = max(1, int(commander_publish_every))

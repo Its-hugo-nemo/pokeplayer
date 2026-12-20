@@ -44,6 +44,31 @@ class Task:
         return f"{self.kind} {p}".strip()
 
 
+def party_knows_cut(state: GameStateV2) -> bool:
+    try:
+        for p in (getattr(state, "party", None) or []):
+            for mv in (getattr(p, "moves", None) or []):
+                if str(mv).strip().lower() == "cut":
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def has_ss_ticket(state: GameStateV2) -> bool:
+    try:
+        return any("ticket" in str(getattr(it, "name", "")).lower() and int(getattr(it, "qty", 0) or 0) > 0
+                   for it in (getattr(getattr(state, "bag", None), "key_items", None) or []))
+    except Exception:
+        return False
+
+
+def needs_hm_cut(state: GameStateV2) -> bool:
+    """HM01 Cut comes from the S.S. Anne captain once the S.S. Ticket is held;
+    teaching it unlocks Vermilion Gym (Lt. Surge) and the Route9 east path."""
+    return has_ss_ticket(state) and not party_knows_cut(state)
+
+
 def needs_bill_ss_ticket(state: GameStateV2) -> bool:
     """True after the Cascade Badge when the S.S. Ticket is still missing.
 
@@ -364,6 +389,8 @@ class Planner:
         # approach until the ticket is held.
         if needs_bill_ss_ticket(state):
             out.append(Task("quest", (("id", "bill_ss_ticket"),)))
+        elif needs_hm_cut(state):
+            out.append(Task("quest", (("id", "hm_cut"),)))
 
         # 2. Campaign: next major fight, training to its level target first.
         nxt = self.next_major_fight(ledger)
@@ -415,6 +442,44 @@ class Planner:
                                             ("mon", species), ("lvl", lvl))))
         except Exception:
             pass
+
+        # 3c. CutTree candidates once Cut is known: cuttable trees seal the
+        # Vermilion Gym path (VermilionCity (19,24)) and Route9 east to Route10
+        # (Route9 (2,8)); offer any pack CutTree with a reachable approach tile.
+        if party_knows_cut(state):
+            try:
+                w = self.world
+                cut_done = getattr(w, "cut_trees", set())
+                cur_map = str(state.map_name or ledger.map_name or "")
+                cur_xy = (int(getattr(state, "x", 0) or 0), int(getattr(state, "y", 0) or 0))
+                if cur_map in w.maps:
+                    for mname, mm in w.maps.items():
+                        for o in getattr(mm, "objects", []) or []:
+                            if "CutTree" not in str(getattr(o, "script", "") or ""):
+                                continue
+                            txy = (int(getattr(o, "x", 0) or 0), int(getattr(o, "y", 0) or 0))
+                            if (mname, txy[0], txy[1]) in cut_done:
+                                continue
+                            approach = None
+                            if mname == cur_map:
+                                adj = w.path_to_adjacent(
+                                    mname, cur_xy, txy, avoid_warps=True,
+                                    avoid=w.static_object_tiles(mname), fallback_without_avoid=True)
+                                if adj is not None and adj[0]:
+                                    approach = adj[0][-1]
+                            else:
+                                for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                                    ax, ay = txy[0] + dx, txy[1] + dy
+                                    if not (mm.walkable(ax, ay) and w.region_of(mname, (ax, ay)) is not None):
+                                        continue
+                                    if w.find_region_route(cur_map, cur_xy, mname, (ax, ay)) is not None:
+                                        approach = (ax, ay)
+                                        break
+                            if approach is None:
+                                continue
+                            out.append(Task("cut_tree", (("map", mname), ("x", txy[0]), ("y", txy[1]))))
+            except Exception:
+                pass
 
         # 4. Exploration (all maps/landmarks).
         target_map = self.nearest_unvisited_landmark(ledger)

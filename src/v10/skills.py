@@ -98,6 +98,10 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
                 continue
             if (int(ox), int(oy)) in fossil_tiles:
                 continue
+            if "CutTree" in str(getattr(o, "script", "") or "") and (
+                str(map_name), int(ox), int(oy)
+            ) in getattr(world, "cut_trees", set()):
+                continue
             out.add((int(ox), int(oy)))
     if world is not None:
         getter = getattr(world, "runtime_blocked_tiles", None)
@@ -1091,6 +1095,32 @@ class ShopSkill:
         return SkillOutcome("failed", f"shop_buy {item_id} x{qty} failed: {res.detail}", f"shop:fail:{item_id}", state=res.state)
 
 
+def party_knows_cut(state: Any) -> bool:
+    """True when any party mon currently knows the move Cut."""
+    try:
+        for p in (getattr(state, "party", None) or []):
+            for mv in (getattr(p, "moves", None) or []):
+                if str(mv).strip().lower() == "cut":
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def find_hm01(state: Any) -> Optional[Tuple[str, int]]:
+    """Return (bag pocket, item_id) for HM01 Cut if held, else None."""
+    try:
+        bag = getattr(state, "bag", None)
+        for pocket in ("tm_case", "items", "key_items", "poke_balls", "berry_pouch"):
+            for it in (getattr(bag, pocket, None) or []):
+                nm = str(getattr(it, "name", "") or "").strip().lower()
+                if int(getattr(it, "qty", 0) or 0) > 0 and ("hm01" in nm or nm in ("hm01 cut", "cut hm", "hm cut")):
+                    return pocket, int(getattr(it, "item_id", 0) or 0)
+    except Exception:
+        pass
+    return None
+
+
 class QuestSkill:
     """Small deterministic story-quest runner (currently Bill's S.S. Ticket).
 
@@ -1126,6 +1156,8 @@ class QuestSkill:
     def step(self, ctx: SkillContext) -> SkillOutcome:
         st = ctx.state
         assert st is not None
+        if self.quest_id == "hm_cut":
+            return self._step_hm_cut(ctx, st)
         if self.quest_id != "bill_ss_ticket":
             return SkillOutcome("failed", f"unknown quest {self.quest_id!r}", "quest:unknown")
         if self._has_ticket(st):
@@ -1197,6 +1229,191 @@ class QuestSkill:
         status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
         return SkillOutcome("running", f"walking to Bill's PC: {detail}",
                             f"quest:pc:walk:{st.x}:{st.y}",
+                            progress=status in ("ok", "map_changed"), state=ctx.state)
+
+
+    # ----- quest id=hm_cut: HM01 Cut from the S.S. Anne captain + teach it ----
+    HM_CAPTAIN_MAP = "SSAnne_CaptainsOffice"
+    HM_CAPTAIN = (5, 4)
+    CUT_LEARN_PREF = ("raticate", "rattata", "beedrill", "pidgeotto", "pidgey",
+                      "butterfree", "blastoise", "wartortle", "squirtle", "jigglypuff")
+    WEAK_FORGET = (
+        "tail whip", "string shot", "harden", "withdraw", "sand-attack",
+        "defense curl", "sing", "disable", "growl", "leer", "focus energy",
+        "bubble", "poison sting", "tackle", "quick attack",
+    )
+
+    def _pick_teach_slot(self, st: GameStateV2) -> Optional[int]:
+        party = list(getattr(st, "party", None) or [])
+        tried = getattr(self, "_cut_tried_slots", None)
+        if tried is None:
+            tried = self._cut_tried_slots = set()
+        ranked = []
+        for p in party:
+            if getattr(p, "is_egg", False):
+                continue
+            sp = str(getattr(p, "species", "") or "").strip().lower()
+            if sp in self.CUT_LEARN_PREF:
+                rank = self.CUT_LEARN_PREF.index(sp)
+            else:
+                rank = len(self.CUT_LEARN_PREF) + 1
+            slot = int(getattr(p, "slot", 0) or 0)
+            if slot in tried:
+                continue
+            ranked.append((rank, slot))
+        ranked.sort()
+        return ranked[0][1] if ranked else None
+
+    @classmethod
+    def _forget_slot_for(cls, p: Any) -> Optional[int]:
+        moves = [str(m) for m in (getattr(p, "moves", None) or [])]
+        if len(moves) < 4:
+            return None
+        low = [m.strip().lower() for m in moves]
+        for weak in cls.WEAK_FORGET:
+            if weak in low:
+                return low.index(weak) + 1
+        return 1
+
+    def _step_hm_cut(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
+        if party_knows_cut(st):
+            return SkillOutcome("done", "HM Cut taught (party knows Cut)", "quest:cut:done",
+                                progress=True, done=True, state=st)
+        if st.in_battle:
+            return SkillOutcome("running", "battle interrupts quest", "quest:cut:battle", state=st)
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "quest:cut:ui", state=st)
+        hm = find_hm01(st)
+        if hm is None:
+            # Walk to the S.S. Anne captain and talk: he hands over HM01 Cut
+            # (rival / ship events along the way are handled by the engine's
+            # battle & modal handlers).
+            if st.map_name != self.HM_CAPTAIN_MAP:
+                if self._nav is None or self._nav.target_map != self.HM_CAPTAIN_MAP:
+                    self._nav = NavigateSkill(self.HM_CAPTAIN_MAP)
+                return self._nav.step(ctx)
+            target = self.HM_CAPTAIN
+            if abs(int(st.x) - target[0]) + abs(int(st.y) - target[1]) == 1:
+                face = _dir_between((int(st.x), int(st.y)), target)
+                _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+                ctx.state = s2
+                _, s3 = ctx.driver.tap_button("A", max_frames=45)
+                ctx.state = s3
+                return SkillOutcome("running", "talking to the S.S. Anne captain", "quest:cut:talk",
+                                    progress=True, state=s3)
+            avoid = _visible_object_avoid(st, ctx.world) - {target}
+            adj = ctx.world.path_to_adjacent(
+                self.HM_CAPTAIN_MAP, (int(st.x), int(st.y)), target,
+                avoid_warps=True, avoid=avoid, fallback_without_avoid=True,
+            )
+            if adj is None:
+                adj = ctx.world.path_to_adjacent(
+                    self.HM_CAPTAIN_MAP, (int(st.x), int(st.y)), target, avoid_warps=True,
+                )
+            if adj is None:
+                return SkillOutcome("failed", f"captain {target} unreachable on {self.HM_CAPTAIN_MAP}",
+                                    "quest:cut:nopath", reason="no_local_path", required_state="route")
+            path, _face = adj
+            status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+            return SkillOutcome("running", f"walking to captain: {detail}",
+                                f"quest:cut:walk:{st.x}:{st.y}",
+                                progress=status in ("ok", "map_changed"), state=ctx.state)
+
+        # HM01 held: teach it to a Cut learner (forgetting a weak status move if full)
+        pocket, item_id = hm
+        slot = self._pick_teach_slot(st)
+        if slot is None:
+            return SkillOutcome("failed", "no remaining party mon candidate can learn Cut",
+                                "quest:cut:nolearn", reason="cut_learn", required_state="overworld")
+        mon = next((p for p in (st.party or []) if int(getattr(p, "slot", 0) or 0) == slot), None)
+        forget = self._forget_slot_for(mon) if mon is not None else None
+        res = ctx.fsm("bag").use_item(pocket, int(item_id), target_slot=int(slot),
+                                      replace_move_slot=forget)
+        try:
+            st2 = ctx.driver.decoder.read_state()
+            ctx.state = st2
+        except Exception:
+            st2 = st
+        if party_knows_cut(st2):
+            return SkillOutcome("done", f"HM Cut taught to party slot {slot}", "quest:cut:done",
+                                progress=True, done=True, state=st2)
+        if res.ok and st2.ui_screen == "OVERWORLD" and not st2.field_locked:
+            # The mon refused the HM (not compatible / no effect): try the next one.
+            self._cut_tried_slots.add(slot)
+            return SkillOutcome("running", f"HM Cut had no effect on party slot {slot}; trying another mon",
+                                f"quest:cut:retry:{slot}", progress=True, state=st2)
+        if not res.ok:
+            return SkillOutcome("running", f"teaching Cut: {res.detail}", "quest:cut:teach",
+                                state=st2)
+        return SkillOutcome("running", "learning Cut (move UI)", "quest:cut:learn", state=st2)
+
+
+class CutTreeSkill:
+    """Use a Cut-knowing party mon on a pack CutTree object, then verify by
+    stepping onto the freed tile and record it in World.cut_trees."""
+
+    name = "cut_tree"
+    max_steps_budget = 500
+
+    def __init__(self, map_name: str, x: int, y: int) -> None:
+        self.map_name = str(map_name)
+        self.tree = (int(x), int(y))
+        self._nav: Optional[NavigateSkill] = None
+        self._talked = False
+
+    def step(self, ctx: SkillContext) -> SkillOutcome:
+        st = ctx.state
+        assert st is not None
+        world = ctx.world
+        if not party_knows_cut(st):
+            return SkillOutcome("failed", "no party mon knows Cut", "cut:nocut",
+                                reason="cut_move", required_state="cut_move")
+        if world.is_cut_tree(self.map_name, self.tree):
+            return SkillOutcome("done", f"Cut tree {self.map_name}{self.tree} already gone",
+                                "cut:done", progress=True, done=True, state=st)
+        if st.in_battle:
+            return SkillOutcome("running", "battle interrupts cutting", "cut:battle", state=st)
+        if st.ui_screen != "OVERWORLD" or st.field_locked:
+            return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "cut:ui", state=st)
+        if st.map_name != self.map_name:
+            if self._nav is None or self._nav.target_map != self.map_name:
+                self._nav = NavigateSkill(self.map_name)
+            return self._nav.step(ctx)
+        dist = abs(int(st.x) - self.tree[0]) + abs(int(st.y) - self.tree[1])
+        if dist == 1:
+            face = _dir_between((int(st.x), int(st.y)), self.tree)
+            if not self._talked:
+                _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+                ctx.state = s2
+                _, s3 = ctx.driver.tap_button("A", max_frames=45)
+                ctx.state = s3
+                self._talked = True
+                return SkillOutcome("running", "talking to the cuttable tree (YES + message)",
+                                    "cut:talk", progress=True, state=s3)
+            # Script finished (field unlocked): verify by stepping onto the tile.
+            from ..semantic_atlas import PathStep
+            res = ctx.driver.walk_step(PathStep(face, self.tree))
+            ctx.state = res.state
+            if (int(res.state.x), int(res.state.y)) == self.tree:
+                world.mark_cut_tree(self.map_name, self.tree)
+                return SkillOutcome("done", f"Cut tree at {self.map_name}{self.tree} removed",
+                                    "cut:done", progress=True, done=True, state=res.state)
+            self._talked = False
+            return SkillOutcome("running", f"tree still blocks {self.tree}; asking Cut again",
+                                "cut:retry", state=res.state)
+        avoid = _visible_object_avoid(st, world)
+        adj = world.path_to_adjacent(self.map_name, (int(st.x), int(st.y)), self.tree,
+                                     avoid_warps=True, avoid=avoid, fallback_without_avoid=True)
+        if adj is None:
+            adj = world.path_to_adjacent(self.map_name, (int(st.x), int(st.y)), self.tree,
+                                         avoid_warps=True)
+        if adj is None:
+            return SkillOutcome("failed", f"Cut tree {self.tree} unreachable on {self.map_name}",
+                                "cut:nopath", reason="no_local_path", required_state="route")
+        path, _face = adj
+        status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+        return SkillOutcome("running", f"walking to Cut tree: {detail}",
+                            f"cut:walk:{st.x}:{st.y}",
                             progress=status in ("ok", "map_changed"), state=ctx.state)
 
 
@@ -2118,6 +2335,8 @@ def build_skill(task: Task, state: GameStateV2, world: World, ledger: ProgressLe
         return ExploreSkill(str(p["map"]))
     if task.kind == "quest":
         return QuestSkill(str(p.get("id", "")))
+    if task.kind == "cut_tree":
+        return CutTreeSkill(str(p.get("map", "") or ""), int(p.get("x", 0) or 0), int(p.get("y", 0) or 0))
     if task.kind == "pc_swap":
         return PCSkill(int(p.get("box", 0)), int(p.get("slot", 0)),
                        mon=str(p.get("mon", "") or ""), lvl=int(p.get("lvl", 0) or 0),

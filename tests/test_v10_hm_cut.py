@@ -1,0 +1,73 @@
+"""HM01 Cut quest + CutTree unblocking world/planner wiring."""
+from __future__ import annotations
+
+from src.contracts import BagPocketItem
+from src.v10.memory import ModelMemory
+from src.v10.ledger import ProgressLedger
+from src.v10.planner import Planner, needs_hm_cut, party_knows_cut
+from src.v10.skills import CutTreeSkill, QuestSkill, SkillContext, build_skill, party_knows_cut as sk_knows_cut
+from src.v10.world import World
+from tests.v10_fixtures import make_mon, make_state
+
+
+def _state(party=None, with_ticket=False, map_name="VermilionCity", x=15, y=6):
+    st = make_state(map_name=map_name, x=x, y=y, party=party or [make_mon(level=20)])
+    if with_ticket:
+        st.bag.key_items = [BagPocketItem(item_id=265, name="S.S. Ticket", qty=1)]
+    return st
+
+
+def test_world_mark_cut_tree_opens_vermilion_gym_path_and_persists(tmp_path):
+    w = World.load()
+    # Vermilion Gym is sealed by a CutTree at (19,24) on a one-tile corridor.
+    assert (19, 24) in w.static_object_tiles("VermilionCity")
+    assert w.find_region_route("VermilionCity", (15, 6), "VermilionCity_Gym") is None
+    w.attach_cut_tree_store(tmp_path / "cut_trees.json")
+    # engine must not treat it as a wall once cut
+    w.cut_trees.add(("VermilionCity", 19, 24))
+    w._apply_cut_tree_caches()
+    assert (19, 24) not in w.static_object_tiles("VermilionCity")
+    assert w.find_region_route("VermilionCity", (15, 6), "VermilionCity_Gym") is not None
+    # mark_cut_tree persists; a fresh world loading the store is still open
+    w.mark_cut_tree("VermilionCity", (19, 24))
+    w2 = World.load()
+    w2.attach_cut_tree_store(tmp_path / "cut_trees.json")
+    assert w2.is_cut_tree("VermilionCity", (19, 24))
+    assert (19, 24) not in w2.static_object_tiles("VermilionCity")
+
+
+def test_planner_offers_hm_cut_before_cut_and_cut_tree_after_cut():
+    w = World.load()
+    pl = Planner(w)
+    st = _state(with_ticket=True)
+    assert needs_hm_cut(st) and not party_knows_cut(st)
+    tasks = pl.candidate_tasks(st, ProgressLedger.from_state(st, w, extra={"dex_owned": set()}))
+    keys = [t.key for t in tasks]
+    assert any(t.kind == "quest" and t.param_dict.get("id") == "hm_cut" for t in tasks)
+    assert not any(t.kind == "cut_tree" for t in tasks)
+
+    cut_mon = make_mon(level=20, moves=["Tackle", "Tail Whip", "Cut", "Quick Attack"])
+    st2 = _state(party=[cut_mon], with_ticket=True)
+    assert party_knows_cut(st2) and sk_knows_cut(st2)
+    assert not needs_hm_cut(st2)
+    tasks2 = pl.candidate_tasks(st2, ProgressLedger.from_state(st2, w, extra={"dex_owned": set()}))
+    cuts = [t for t in tasks2 if t.kind == "cut_tree"]
+    assert cuts, [t.key for t in tasks2]
+    assert any(t.param_dict.get("map") == "VermilionCity" and int(t.param_dict.get("x")) == 19
+               and int(t.param_dict.get("y")) == 24 for t in cuts)
+
+
+def test_quest_hm_cut_completes_when_party_knows_cut_and_build_skill():
+    st = _state(party=[make_mon(level=20, moves=["Tackle", "Tail Whip", "Cut", "Quick Attack"])])
+    ctx = SkillContext(driver=None, world=World.load())
+    ctx.state = st
+    out = QuestSkill("hm_cut").step(ctx)
+    assert out.done and out.progress
+    from src.v10.planner import Task
+    sk = build_skill(Task("cut_tree", (("map", "VermilionCity"), ("x", 19), ("y", 24))), st, ctx.world, None)
+    assert isinstance(sk, CutTreeSkill)
+    # Without Cut the cut-tree skill fails fast with a typed prerequisite
+    st_no = _state()
+    ctx.state = st_no
+    out0 = CutTreeSkill("VermilionCity", 19, 24).step(ctx)
+    assert out0.status == "failed" and out0.reason == "cut_move"

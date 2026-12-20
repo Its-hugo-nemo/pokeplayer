@@ -680,6 +680,7 @@ class BagMenuFSM:
         item_id: int,
         target_slot: Optional[int] = None,
         move_slot: Optional[int] = None,
+        replace_move_slot: Optional[int] = None,
     ) -> MenuResult:
         """Use item from items/key_items/poke_balls/tm_case/berry_pouch with Evolution Stone safety."""
         ball_qty_before = sum(int(b.qty) for b in self.driver.decoder.read_state().bag.poke_balls)
@@ -735,6 +736,24 @@ class BagMenuFSM:
                 for _ in range(max(0, move_slot - 1)):
                     _, st = self.driver.tap_button("DOWN", max_frames=18)
                 _, st = self.driver.tap_button("A", max_frames=60)
+
+        # HM/TM teaching to a mon with 4 moves: FRLG asks to make room (default
+        # YES = A) then opens the move-forget summary screen; replace the chosen
+        # slot with MoveLearnFSM so the new HM move is really learned.
+        if replace_move_slot in (1, 2, 3, 4) and not st.in_battle:
+            for _ in range(8):
+                st = self.driver.decoder.read_state()
+                if st.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT"):
+                    break
+                if st.ui_screen == "OVERWORLD" and not st.field_locked and not st.dialogue:
+                    break
+                _, st = self.driver.tap_button("A", max_frames=45)
+                st = self.driver.decoder.read_state()
+            if st.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT"):
+                mres = MoveLearnFSM(self.driver).decide("replace", int(replace_move_slot))
+                if not mres.ok:
+                    return mres
+                st = mres.state
 
         # CRITICAL EVOLUTION STONE GUARD: NEVER press B if evolution scene started!
         if st.ui_screen == "EVOLUTION":

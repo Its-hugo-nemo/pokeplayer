@@ -271,6 +271,10 @@ class World:
         # router must not pick its shortcut through Saffron (Route12 fix follow-on:
         # the bot bounced at Route6_NorthEntrance guard dialogue forever).
         self.locked_maps: Set[str] = set()
+        # CutTree object tiles already removed with HM01 Cut (persisted in
+        # <state_dir>/cut_trees.json by the engine so a restart keeps them open).
+        self.cut_trees: Set[Tuple[str, int, int]] = set()
+        self._cut_store: Optional[Path] = None
         self._blocked_at: Dict[str, Dict[Tuple[int, int], float]] = {}
         self._blocked_strikes: Dict[str, Dict[Tuple[int, int], int]] = {}
         self._clock = time.monotonic
@@ -905,9 +909,53 @@ class World:
                     continue
                 script = str(getattr(o, "script", "") or "")
                 if "CutTree" in script or "Snorlax" in script:
+                    if "CutTree" in script and (str(map_name), int(ox), int(oy)) in self.cut_trees:
+                        continue
                     tiles.add((int(ox), int(oy)))
         self._static_object_cache[str(map_name)] = tiles
         return tiles
+
+    def attach_cut_tree_store(self, path: Any) -> None:
+        """Load persisted cut-tree tiles from JSON and persist future cuts there."""
+        try:
+            self._cut_store = Path(path)
+            if self._cut_store.exists():
+                import json as _json
+                data = _json.loads(self._cut_store.read_text())
+                for item in data or []:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        self.cut_trees.add((str(item[0]), int(item[1]), int(item[2])))
+                if self.cut_trees:
+                    self._apply_cut_tree_caches()
+        except Exception:
+            pass
+
+    def _apply_cut_tree_caches(self) -> None:
+        self._static_object_cache.clear()
+        self._region_cache.clear()
+        self._region_graph_cache = None
+        self._region_route_cache.clear()
+        self._route_graph_cache.clear()
+        cache = getattr(self, "_internal_region_edge_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+
+    def mark_cut_tree(self, map_name: str, xy: Tuple[int, int]) -> None:
+        """Record a CutTree removed in-game: tile becomes walkable for routing."""
+        key = (str(map_name), int(xy[0]), int(xy[1]))
+        if key not in self.cut_trees:
+            self.cut_trees.add(key)
+            self._apply_cut_tree_caches()
+        if self._cut_store is not None:
+            try:
+                import json as _json
+                self._cut_store.parent.mkdir(parents=True, exist_ok=True)
+                self._cut_store.write_text(_json.dumps(sorted([list(k) for k in self.cut_trees])))
+            except Exception:
+                pass
+
+    def is_cut_tree(self, map_name: str, xy: Tuple[int, int]) -> bool:
+        return (str(map_name), int(xy[0]), int(xy[1])) in self.cut_trees
 
     def regions(self, map_name: str) -> dict:
         """Connected tile regions of ``map_name`` under directed moves.

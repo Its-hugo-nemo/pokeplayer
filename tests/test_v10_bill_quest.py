@@ -69,4 +69,6 @@ def test_planner_offers_bill_quest_after_cascade_without_ticket():
     st.bag.key_items = [BagPocketItem(item_id=1, name="S.S. Ticket", qty=1)]
     assert needs_bill_ss_ticket(st) is False
     tasks2 = Planner(WORLD).candidate_tasks(st, ledger)
-    assert not any(t.kind == "quest" for t in tasks2), [t.key for t in tasks2]
+    # With the ticket held the Bill quest is done; the HM Cut quest becomes the
+    # next offered quest (quest(id=hm_cut)), so no bill_ss_ticket quest remains.
+    assert not any(t.kind == "quest" and t.param_dict.get("id") == "bill_ss_ticket" for t in tasks2), [t.key for t in tasks2]
