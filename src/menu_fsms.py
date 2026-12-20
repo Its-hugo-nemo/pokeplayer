@@ -662,14 +662,19 @@ class BagMenuFSM:
         if target_idx < 0:
             return MenuResult(False, "FAILED", f"item_id {item_id} not found in pocket {pocket_names[pocket_idx]}.", st)
 
+        def _cur(s: GameStateV2) -> int:
+            if pocket_idx == 3:
+                return s.bag.tm_case_cursor + s.bag.tm_case_scroll
+            return s.bag.cursor_pos[pocket_idx] + s.bag.scroll_pos[pocket_idx]
+
         for _ in range(len(items) + 6):
-            cur_idx = st.bag.cursor_pos[pocket_idx] + st.bag.scroll_pos[pocket_idx]
+            cur_idx = _cur(st)
             if cur_idx == target_idx:
                 return MenuResult(True, "OK", f"Cursor aligned on item index {target_idx}.", st)
             btn = "DOWN" if cur_idx < target_idx else "UP"
             _, st = self.driver.tap_button(
                 btn,
-                predicate=lambda s, p=pocket_idx, prev=cur_idx: (s.bag.cursor_pos[p] + s.bag.scroll_pos[p]) != prev,
+                predicate=lambda s, prev=cur_idx: _cur(s) != prev,
                 max_frames=24,
             )
         return MenuResult(False, "TIMEOUT", f"Failed to align cursor to item_id {item_id}.", st)
@@ -710,20 +715,41 @@ class BagMenuFSM:
             sel_c = self._select_item_in_pocket(1, container.item_id)
             if not sel_c.ok:
                 return sel_c
-            # Open TM Case / Berry Pouch: verified A presses (the bag drops early taps)
-            st = self._tap_until_changed("A", max_taps=8, max_frames=36)
-            if st.bag.active_pocket != (3 if pocket == "tm_case" else 4):
-                st = self._tap_until_changed("A", max_taps=8, max_frames=36)
+            # Open the TM Case / Berry Pouch: A on the Key Item opens the item
+            # context menu (OPEN is entry 0 for TM CASE), then A selects OPEN.
+            # TM Case is open while sTMCaseDynamicResources is non-NULL (its
+            # active-pocket field stays on Key Items and gBagPositionStruct has
+            # no TM Case cursor, so the old active_pocket==3 test never passed).
             p_idx = 3 if pocket == "tm_case" else 4
+            for _ in range(6):
+                st = self.driver.decoder.read_state()
+                if pocket == "tm_case" and st.bag.tm_case_open:
+                    break
+                if pocket == "berry_pouch" and st.bag.active_pocket == 4:
+                    break
+                _, st = self.driver.tap_button("A", max_frames=45)
+            st = self.driver.decoder.read_state()
+            if pocket == "tm_case" and not st.bag.tm_case_open:
+                return MenuResult(False, "FAILED", "TM Case did not open from Key Items.", st)
             sel_i = self._select_item_in_pocket(p_idx, item_id)
             if not sel_i.ok:
                 return sel_i
 
         # Select item -> USE.  The bag slide-in / selected message drops early A
         # taps; press until an observable change lands, then confirm the same way.
-        st = self._tap_until_changed("A", max_taps=8, max_frames=36)
-        if st.ui_screen == "BAG_MENU":
+        if pocket == "tm_case":
+            # A opens the USE/GIVE/EXIT context menu (default USE); next A
+            # (after any dropped press) fades into the party menu for item use.
+            for _ in range(6):
+                st = self.driver.decoder.read_state()
+                if st.ui_screen == "PARTY_MENU":
+                    break
+                _, st = self.driver.tap_button("A", max_frames=60)
+            st = self.driver.decoder.read_state()
+        else:
             st = self._tap_until_changed("A", max_taps=8, max_frames=36)
+            if st.ui_screen == "BAG_MENU":
+                st = self._tap_until_changed("A", max_taps=8, max_frames=36)
 
         # If target party slot needed (Potions, Revives, Status heals, Ethers, Evolution Stones, TMs/HMs)
         if st.ui_screen == "PARTY_MENU" and target_slot is not None:

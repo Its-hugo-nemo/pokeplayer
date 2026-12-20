@@ -537,6 +537,13 @@ class FairPlayRAMDecoder:
             cursor3 = list(struct.unpack_from("<3H", bag_pos_raw, 14))
             bag.scroll_pos = scroll3 + [0, 0]
             bag.cursor_pos = cursor3 + [0, 0]
+        try:
+            tm_dyn = self.bus.read_bytes(s.addr("sTMCaseDynamicResources"), 4)
+            bag.tm_case_open = struct.unpack("<I", tm_dyn)[0] != 0
+            tm_raw = self.bus.read_bytes(s.addr("sTMCaseStaticResources"), 12)
+            bag.tm_case_cursor, bag.tm_case_scroll = struct.unpack_from("<HH", tm_raw, 8)
+        except Exception:
+            pass
 
         if in_game:
             regions2: List[Tuple[int, int]] = [

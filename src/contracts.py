@@ -131,6 +131,11 @@ class BagState:
     active_pocket: int = 0
     cursor_pos: List[int] = field(default_factory=lambda: [0, 0, 0, 0, 0])
     scroll_pos: List[int] = field(default_factory=lambda: [0, 0, 0, 0, 0])
+    # FRLG TM Case (TMs + HMs) keeps its cursor in sTMCaseStaticResources, not
+    # gBagPositionStruct, and is open while sTMCaseDynamicResources is non-NULL.
+    tm_case_open: bool = False
+    tm_case_cursor: int = 0
+    tm_case_scroll: int = 0
 
     def pocket_list(self, pocket: str) -> List[BagPocketItem]:
         return getattr(self, pocket, [])
