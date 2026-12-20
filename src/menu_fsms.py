@@ -791,6 +791,22 @@ class BagMenuFSM:
                 if not mres.ok:
                     return mres
                 st = mres.state
+                # Finish the item-use UI: Acknowledge the "learned/forgot" messages,
+                # then B out of any submenu / party menu until OVERWORLD is unlocked.
+                # Without this the generic overworld-screen handler toggled
+                # PARTY_MENU <-> OTHER_MENU forever after the move was learned.
+                for _ in range(40):
+                    st = self.driver.decoder.read_state()
+                    if st.ui_screen == "OVERWORLD" and not st.field_locked:
+                        break
+                    if st.ui_screen == "EVOLUTION":
+                        return MenuResult(True, "EVOLUTION_STARTED", "Evolution scene triggered; B-unwind suppressed.", st)
+                    if st.ui_screen == "MOVE_LEARN" and not st.dialogue:
+                        break
+                    if st.dialogue or (st.ui_screen == "OVERWORLD" and st.field_locked):
+                        _, st = self.driver.tap_button("A", max_frames=45)
+                    else:
+                        _, st = self.driver.tap_button("B", max_frames=45)
 
         # CRITICAL EVOLUTION STONE GUARD: NEVER press B if evolution scene started!
         if st.ui_screen == "EVOLUTION":
