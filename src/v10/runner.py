@@ -1346,10 +1346,10 @@ class EngineV10:
             # blocked and low-level west Kanto is unreachable; offer the ticket quest
             # instead of training on high-level Route4.
             try:
-                from .planner import needs_bill_ss_ticket
+                from .planner import needs_bill_ss_ticket, needs_hm_cut
                 if needs_bill_ss_ticket(state):
                     cands.append(Task("quest", (("id", "bill_ss_ticket"),)))
-                else:
+                elif not needs_hm_cut(state):
                     from .ledger import even_party_state
                     lv = [int(p.level) for p in state.party if not getattr(p, "is_egg", False)]
                     if len(lv) >= 2 and not even_party_state(lv)[0]:
@@ -1358,6 +1358,11 @@ class EngineV10:
                 pass
         try:
             cands.extend(self.planner.candidate_tasks(state, ledger))
+            # While the HM Cut quest or a reachable cut_tree is offered, do not
+            # inject the standing even-train candidate: the unlock must be picked
+            # first (planner already dropped its own grind candidates).
+            if any(t.kind == "cut_tree" or (t.kind == "quest" and t.param_dict.get("id") == "hm_cut") for t in cands):
+                cands = [t for t in cands if not (t.kind == "train" and t.param_dict.get("even") == 1)]
         except Exception:
             pass
         self._last_raw_candidates = list(cands)
