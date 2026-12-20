@@ -81,3 +81,18 @@ def test_decorative_zero_script_pack_object_on_warp_tile_not_avoided():
     st = _state(map_name="SSAnne_2F_Corridor", x=2, y=2)
     avoid = _visible_object_avoid(st, w)
     assert (30, 2) not in avoid
+
+
+def test_cut_tree_live_visible_object_no_longer_avoided():
+    """After a pack CutTree is cut its tile is walkable; a stale live
+    visible_objects entry at that tile must not seal CeruleanCity's garden exit."""
+    from types import SimpleNamespace
+    from src.v10.skills import _visible_object_avoid
+    w = World.load()
+    w.mark_cut_tree("CeruleanCity", (26, 32))
+    st = _state(map_name="CeruleanCity", x=19, y=31)
+    st.visible_objects = [SimpleNamespace(x=26, y=32, gfx_id=95),
+                          SimpleNamespace(x=12, y=30, gfx_id=23)]
+    avoid = _visible_object_avoid(st, w)
+    assert (26, 32) not in avoid
+    assert (12, 30) in avoid

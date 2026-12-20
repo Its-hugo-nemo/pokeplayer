@@ -84,10 +84,17 @@ def _visible_object_avoid(state: GameStateV2, world: Any = None) -> Set[Tuple[in
         for o in getattr(m, "objects", []) or []:
             if "Fossil" in str(getattr(o, "script", "")):
                 fossil_tiles.add((int(getattr(o, "x", 0)), int(getattr(o, "y", 0))))
+    cut_done = getattr(world, "cut_trees", set()) if world is not None else set()
     for o in getattr(state, "visible_objects", []) or []:
         x = getattr(o, "x", None)
         y = getattr(o, "y", None)
         if x is None or y is None:
+            continue
+        # A cut tree's object can stay in live visible_objects for a while (or be
+        # reported with stale data); its tile is walkable in-game once cut, so
+        # never avoid it — at CeruleanCity (26,32) the tree is the sole gate out
+        # of the garden pocket and the live entry sealed the bot inside forever.
+        if (str(map_name), int(x), int(y)) in cut_done:
             continue
         if (int(x), int(y)) != own:
             out.add((int(x), int(y)))
