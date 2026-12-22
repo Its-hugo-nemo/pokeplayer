@@ -14,7 +14,7 @@ Eliminates every v1 blind-macro failure:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from .frame_driver import FrameDriver
 from .ram_decoder import GameStateV2, OwnPokemon, decode_gen3_string

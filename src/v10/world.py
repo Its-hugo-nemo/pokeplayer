@@ -12,7 +12,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 if TYPE_CHECKING:
     from ..semantic_atlas import PathStep
@@ -1313,7 +1313,6 @@ class World:
         if not cands:
             return []
         if from_map:
-            order = {m: i for i, m in enumerate([from_map])}
             scored = []
             for c in cands:
                 route = self.find_map_route(from_map, c["map"]) if from_map in self.maps else None

@@ -26,8 +26,8 @@ state that can be snapshotted into a checkpoint).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
 
 
 def durable_fingerprint(ledger: Any) -> Tuple[Any, ...]:

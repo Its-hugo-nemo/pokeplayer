@@ -1015,7 +1015,6 @@ class ViewerCore:
     def display_state(self) -> Dict[str, Any]:
         v = self.read_view()
         c = v.get("commander") or {}
-        culprit = ""
         try:
             b = v.get("battle") or {}
             btype = str(b.get("type") or "BATTLE")

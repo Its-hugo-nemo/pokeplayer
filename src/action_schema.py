@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .ram_decoder import GameStateV2, OwnPokemon
-from .intent_api import INCIDENTAL_MENU_SCREENS, SCREEN_INTENTS, allowed_intents, classify_substage
+from .intent_api import INCIDENTAL_MENU_SCREENS, classify_substage
 from .rom_ref import RomSpeciesRef
 from .longterm_goals import LONG_TERM_GOAL_IDS
 from .semantic_atlas import SemanticAtlas, SemanticPOISet, map_id_of

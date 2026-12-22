@@ -11,7 +11,7 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
@@ -20,10 +20,7 @@ from .ledger import ProgressLedger, V10MemoryReader
 from .loopguard import GuardDecision, LoopGuard, durable_fingerprint
 from .memory import GOAL_IDS, ModelMemory, commander_digest, goal_for_task
 from .planner import Planner, Task, party_needs_healing
-from .skills import (
-    BattleSkill, ChallengeSkill, HealSkill, NavigateSkill, SkillContext, SkillOutcome,
-    ShopSkill, build_skill,
-)
+from .skills import BattleSkill, SkillContext, SkillOutcome, build_skill
 from .world import World
 
 _CLOSE_MENU_SCREENS = ("START_MENU", "BAG_MENU", "PC_STORAGE", "SUMMARY_SCREEN")

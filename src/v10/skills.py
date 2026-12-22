@@ -6,14 +6,14 @@ The runner is the only writer and the loop guard bounds every skill.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..contracts import GameStateV2
 from .ledger import ProgressLedger
 from .loopguard import LoopGuard
 from .planner import Task, party_needs_healing
-from .world import DIRS, OPPOSITE, World, WorldMap
+from .world import DIRS, OPPOSITE, World
 from .battle_policy import choose_battle_action
 
 

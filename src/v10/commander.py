@@ -16,7 +16,7 @@ Run-once contract (agreed with Arcas):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 # Keep in sync with memory.GOAL_IDS (imported lazily-safe; memory has no deps on us).
 try:

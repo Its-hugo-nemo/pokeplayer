@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..contracts import GameStateV2
-from .ledger import is_shiny
 
 HEAL_ITEM_NAMES = ("Potion", "Super Potion", "Hyper Potion", "Max Potion", "Full Restore",
                    "Fresh Water", "Soda Pop", "Lemonade")
