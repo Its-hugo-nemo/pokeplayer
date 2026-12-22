@@ -336,15 +336,28 @@ class PartyMenuActuator:
         return MenuResult(False, "FAILED", f"Could not confirm switch to slot {target_slot} ({' | '.join(trace)}).", st)
 
 
-def _unwind_to_overworld(driver: FrameDriver, max_taps: int = 8) -> GameStateV2:
-    """Safely unwind menus back to unlocked OVERWORLD — NEVER presses B during EVOLUTION."""
+def _unwind_to_overworld(driver: FrameDriver, max_taps: int = 10) -> GameStateV2:
+    """Safely unwind menus back to unlocked OVERWORLD — NEVER presses B during EVOLUTION.
+
+    Each B tap settles before the next one: back-to-back taps at 36-60-frame spacing
+    bounced OTHER_MENU (TM Case list) -> BAG_MENU -> OTHER_MENU without converging
+    and left the field TM Case open after teaching HM01 Cut.
+    """
     st = driver.decoder.read_state()
     for _ in range(max_taps):
         if st.ui_screen == "EVOLUTION":
             return st
         if st.ui_screen == "OVERWORLD" and not st.field_locked:
             return st
+        before = (st.ui_screen, st.dialogue or "", bool(st.field_locked))
         _, st = driver.tap_button("B", max_frames=36)
+        try:
+            _, st = driver.wait_until(
+                lambda s, b=before: (s.ui_screen, s.dialogue or "", bool(s.field_locked)) != b,
+                max_frames=45,
+            )
+        except Exception:
+            st = driver.decoder.read_state()
     return st
 
 

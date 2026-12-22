@@ -145,6 +145,7 @@ class EngineV10:
         self._battle_text_no_change_presses = 0
         self._battle_escape_count = 0
         self._textbox_stall_rounds = 0
+        self._other_menu_ticks = 0
         self._pending_failure: Optional[Dict[str, Any]] = None
         self._loaded_ledger_persist: Optional[Dict[str, Any]] = None
         # Idle recovery: when retry cooldown + macro gate block every candidate the
@@ -190,6 +191,13 @@ class EngineV10:
         self._recent_tick_sigs: Deque[Tuple[Any, ...]] = deque(maxlen=32)
         self._watchdog_cooldown_until = 0
         self._watchdog_events = 0
+        self._watchdog_progress_fp: Any = None
+        # 30-minute wide snapshot: durable-state fingerprint over wall clock, so a
+        # loop that keeps changing its tick signatures (or idles between orders of
+        # alternating shapes) still shows "no durable progress for N minutes".
+        self._wide_snap_next_ts = 0.0
+        self._wide_snap_history: List[Dict[str, Any]] = []
+        self._wide_loop_streak = 0
         if self.state_dir:
             lp = self.state_dir / "v10_ledger.json"
             if lp.exists():
@@ -536,8 +544,37 @@ class EngineV10:
         return self._tick_tail(res.state, "done" if res.ok else "failed", res.detail, "naming",
                                action_key=f"naming:{name}", progress=res.ok, extra_checkpoint=False)
 
+    def _escape_stray_menu(self, state: GameStateV2, max_taps: int = 10) -> Tuple[GameStateV2, bool]:
+        """Back out stray overworld menus (party, TM Case, bag) to unlocked OVERWORLD.
+
+        Each B tap is followed by a settle wait. Raw B taps at 60-frame spacing
+        bounced OTHER_MENU -> BAG_MENU -> OTHER_MENU without converging, so the old
+        party-menu branch stopped at OTHER_MENU and the next tick's A re-opened the
+        party menu (live wedge: field TM Case open after teaching HM01 Cut).
+        """
+        st = state
+        for _ in range(max_taps):
+            if st.ui_screen == "OVERWORLD" and not st.field_locked and not st.in_battle:
+                return st, True
+            before = (st.ui_screen, st.dialogue or "", bool(st.field_locked))
+            _, st = self.driver.tap_button("B", max_frames=60)
+            try:
+                _, st = self.driver.wait_until(
+                    lambda s, b=before: (s.ui_screen, s.dialogue or "", bool(s.field_locked)) != b,
+                    max_frames=45,
+                )
+            except Exception:
+                try:
+                    st = self.driver.decoder.read_state()
+                except Exception:
+                    pass
+        ok = st.ui_screen == "OVERWORLD" and not st.field_locked
+        return st, ok
+
     def _advance_overworld_screen(self, state: GameStateV2, ledger: ProgressLedger, state_fp: str) -> TickResult:
         """Deterministic handling for non-battle modal screens; postcondition: advances RAM screen/dialogue or emits bounded stall."""
+        if state.ui_screen != "OTHER_MENU":
+            self._other_menu_ticks = 0
         if state.ui_screen == "EVOLUTION":
             ok, st = self.driver.wait_until(lambda s: s.ui_screen != "EVOLUTION", max_frames=240)
             for _ in range(8):
@@ -595,15 +632,33 @@ class EngineV10:
                                        f"stop-learn prompt -> {st.ui_screen}", "overworld_screen",
                                        action_key="learn:stop_prompt", progress=changed,
                                        extra_checkpoint=False)
-            st = state
-            for _ in range(6):
-                if st.ui_screen == "OVERWORLD" and not st.field_locked:
-                    break
-                _, st = self.driver.tap_button("B", max_frames=60)
-            ok = st.ui_screen == "OVERWORLD" and not st.field_locked
+            st, ok = self._escape_stray_menu(state)
             return self._tick_tail(st, "done" if ok else "running",
                                    f"left stray party menu -> {st.ui_screen}", "menu",
                                    action_key="close:PARTY_MENU", progress=ok,
+                                   extra_checkpoint=False)
+        if state.ui_screen == "OTHER_MENU" and not state.in_battle and not state.dialogue:
+            # Unknown menu callback outside the classified list (the field TM
+            # Case list left open after teaching HM01 Cut: CB2 is neither
+            # Overworld nor Bag, so it decodes OTHER_MENU).  A here re-opens
+            # the context/party menu, so only B is safe.  Warp/menu fades read
+            # OTHER_MENU briefly too, so require the screen to persist first.
+            self._other_menu_ticks += 1
+            if self._other_menu_ticks < 3:
+                try:
+                    _, st0 = self.driver.wait_until(
+                        lambda s: s.ui_screen != "OTHER_MENU", max_frames=40)
+                except Exception:
+                    st0 = self.driver.decoder.read_state()
+                return self._tick_tail(st0, "running",
+                                       f"unknown menu settling ({self._other_menu_ticks}/3)",
+                                       "menu", action_key="settle:OTHER_MENU",
+                                       progress=False, extra_checkpoint=False)
+            self._other_menu_ticks = 0
+            st, ok = self._escape_stray_menu(state)
+            return self._tick_tail(st, "done" if ok else "running",
+                                   f"left stray menu -> {st.ui_screen}", "menu",
+                                   action_key="close:OTHER_MENU", progress=ok,
                                    extra_checkpoint=False)
         if state.ui_screen in ("MOVE_LEARN", "MOVE_LEARN_PROMPT") and not state.in_battle:
             # Stray overworld TM/HM forget screen (resumed mid item use): replace
@@ -945,32 +1000,125 @@ class EngineV10:
     # idle tick (budget refills on any state/screen/ledger change or normal pick).
     RECOVERY_BUDGET = 4
 
+    WATCHDOG_CYCLE_MAX_DISTINCT = 4
+    WATCHDOG_WINDOW = 32
+    WIDE_SNAPSHOT_SECONDS = 1800
+    WIDE_LOOP_ALERT_SNAPSHOTS = 2
+
+    def _maybe_wide_snapshot(self) -> None:
+        """30-minute durable-state snapshot: catches wide loops that keep changing tick signatures."""
+        now = time.time()
+        if now < self._wide_snap_next_ts:
+            return
+        self._wide_snap_next_ts = now + self.WIDE_SNAPSHOT_SECONDS
+        try:
+            st = self.ctx.state or self.decoder.read_state()
+        except Exception:
+            st = None
+        ledger = self.ledger
+        fp = durable_fingerprint(ledger) if ledger is not None else ()
+        snap: Dict[str, Any] = {
+            "ts": now,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "step": self.step_count,
+            "durable": [str(x) for x in fp],
+            "badges": sorted(getattr(ledger, "badges", []) or []) if ledger is not None else [],
+            "dex_owned": len(getattr(ledger, "owned_species", []) or []) if ledger is not None else 0,
+            "visited_maps": len(getattr(ledger, "visited_maps", []) or []) if ledger is not None else 0,
+            "party": [[str(s), int(l)] for s, l in zip(getattr(ledger, "party_species", []) or [],
+                                                        getattr(ledger, "party_levels", []) or [])]
+                     if ledger is not None else [],
+            "money": int(getattr(ledger, "money", 0) or 0) if ledger is not None else 0,
+            "map": getattr(st, "map_name", ""), "x": int(getattr(st, "x", 0) or 0),
+            "y": int(getattr(st, "y", 0) or 0), "ui": getattr(st, "ui_screen", ""),
+            "task": self.active_task.key if self.active_task is not None else "",
+        }
+        prev = self._wide_snap_history[-1] if self._wide_snap_history else None
+        snap["changed"] = prev is None or snap["durable"] != prev.get("durable")
+        self._wide_snap_history.append(snap)
+        del self._wide_snap_history[:-24]
+        if snap["changed"]:
+            self._wide_loop_streak = 0
+        else:
+            self._wide_loop_streak += 1
+            mins = (self._wide_loop_streak + 1) * self.WIDE_SNAPSHOT_SECONDS // 60
+            self.record_outcome({
+                "event": "wide_loop_suspect",
+                "detail": (f"no durable progress for {mins} min (step {self.step_count}, "
+                           f"{snap['map']} {snap['x']},{snap['y']} {snap['ui']})"),
+            })
+            if self._wide_loop_streak >= self.WIDE_LOOP_ALERT_SNAPSHOTS:
+                self._wide_loop_streak = 0
+                self._watchdog_events += 1
+                detail = (f"wide loop alert: no durable progress for {mins} min "
+                          f"(badges {snap.get('badges')}, dex {snap.get('dex_owned')}, "
+                          f"maps {snap.get('visited_maps')}, money {snap.get('money')})")
+                self.record_outcome({"event": "wide_loop_alert", "detail": detail,
+                                     "map": snap.get("map"), "task": snap.get("task", "")})
+                if self.state_dir:
+                    try:
+                        (Path(self.state_dir) / "WIDE_LOOP_ALERT.json").write_text(json.dumps({
+                            "ts": now, "step": self.step_count, "detail": detail,
+                            "map": snap.get("map"), "x": snap.get("x"), "y": snap.get("y"),
+                            "ui": snap.get("ui"), "task": snap.get("task", ""),
+                        }, indent=1))
+                    except Exception:
+                        pass
+                if self.active_task is not None:
+                    try:
+                        self._drop_task(detail, fail=True, failure_reason="wide_loop",
+                                        state_fp=self._state_fp(st, ledger) if ledger is not None else "")
+                    except Exception:
+                        pass
+        if self.state_dir:
+            try:
+                (Path(self.state_dir) / "v10_wide_snapshot.json").write_text(json.dumps(
+                    {"latest": snap, "history": self._wide_snap_history}, indent=1))
+            except Exception:
+                pass
+
     def tick(self) -> TickResult:
         """Public tick: run one engine step under the global stuck watchdog."""
         res = self._tick_once()
         try:
+            self._maybe_wide_snapshot()
             st = self.ctx.state or self.decoder.read_state()
             if st.in_battle:
                 return res  # battle loop escape/_unstick_battle owns battle screens
-            if res.skill == "overworld_screen" and st.ui_screen in ("OVERWORLD", "OTHER_MENU", "DIALOGUE"):
-                # Dialogue/text-box ticks are bounded by _record_textbox_dry_press
-                # (3 rounds of MAX_TEXTBOX_DRY_A, then drop task + B).  Keeping them
-                # out of the watchdog stops it aborting legitimate slow multi-page
-                # gym-leader speeches (Brock dialogue at step 4066 false positive).
-                self._recent_tick_sigs.clear()
-                return res
             task_key = self.active_task.key if self.active_task is not None else ""
             norm_detail = re.sub(r"\d+", "#", str(res.detail or ""))[:80]
             norm_key = re.sub(r"\d+", "#", str(res.action_key or ""))
             sig = (res.status, norm_key, norm_detail, st.map_name, int(st.x), int(st.y),
                    st.ui_screen, bool(st.field_locked), task_key)
-            self._recent_tick_sigs.append(sig)
-            if self.step_count >= self._watchdog_cooldown_until and self._recent_tick_sigs.count(sig) >= self.WATCHDOG_MIN_REPEATS:
+            # Durable progress re-arms the window; only progress clears it. A tick
+            # shape never clears the window (the old clear() on overworld_screen
+            # text ticks let an alternating OTHER_MENU<->PARTY_MENU cycle run 2 days).
+            fp_now = durable_fingerprint(self.ledger) if self.ledger is not None else ()
+            if fp_now != self._watchdog_progress_fp:
+                self._watchdog_progress_fp = fp_now
+                self._recent_tick_sigs.clear()
+            # Text-box ticks are still bounded by _record_textbox_dry_press (3 rounds
+            # of MAX_TEXTBOX_DRY_A, then drop task + B), so they stay out of the
+            # signature deque without wiping the rest of the window.
+            textbox_tick = (res.skill == "overworld_screen"
+                            and st.ui_screen in ("OVERWORLD", "OTHER_MENU", "DIALOGUE"))
+            if not textbox_tick:
+                self._recent_tick_sigs.append(sig)
+            sigs = list(self._recent_tick_sigs)
+            repeated = sigs.count(sig) >= self.WATCHDOG_MIN_REPEATS
+            # Changing signatures evade the repeat count: a full window that cycles
+            # through a handful of distinct signatures with no durable progress is
+            # the same stuck loop.
+            cycle = (len(sigs) >= self.WATCHDOG_WINDOW
+                     and len(set(sigs)) <= self.WATCHDOG_CYCLE_MAX_DISTINCT)
+            if (repeated or cycle) and self.step_count >= self._watchdog_cooldown_until:
+                why = (f"repeat x{sigs.count(sig)}" if repeated
+                       else f"small cycle {len(set(sigs))} sigs over {len(sigs)} ticks")
                 self._watchdog_cooldown_until = self.step_count + 16
                 self._recent_tick_sigs.clear()
                 self._watchdog_events += 1
                 detail = (f"watchdog aborted stuck order x{self._watchdog_events}: "
-                          f"{res.action_key} | {str(res.detail)[:100]}")
+                          f"{res.action_key} | {str(res.detail)[:100]} [{why}]")
                 self.record_outcome({"event": "watchdog_stuck", "task": task_key,
                                      "detail": detail, "screen": st.ui_screen,
                                      "map": st.map_name, "action_key": res.action_key})
@@ -982,6 +1130,13 @@ class EngineV10:
                         break
                     _, s = self.driver.tap_button("B", max_frames=60)
                     s = self.decoder.read_state()
+                if not (s.ui_screen == "OVERWORLD" and not s.field_locked):
+                    # Settle after each B: raw back-to-back taps bounced
+                    # OTHER_MENU -> BAG_MENU -> OTHER_MENU without converging.
+                    try:
+                        s, _esc_ok = self._escape_stray_menu(s, max_taps=6)
+                    except Exception:
+                        pass
                 if not (s.ui_screen == "OVERWORLD" and not s.field_locked):
                     for _ in range(4):
                         _, s = self.driver.tap_button("A", max_frames=45)
