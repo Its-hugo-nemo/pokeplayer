@@ -1645,7 +1645,75 @@ class EngineV10:
         if unlock:
             rest = [t for t in out if t not in unlock]
             out = unlock + rest
+        # A cut tree whose macro outcome is already "ok" was cut before and
+        # regrew on map reload.  Offer it only when cutting it actually opens a
+        # route to a target that is unreachable right now (next major fight,
+        # nearest unvisited landmark, heal map).  Otherwise the decider keeps
+        # re-picking respawned trees and leaves the map before the opened path
+        # is used, so the trees respawn and the loop never ends.
+        if self.memory is not None:
+            targets = self._cut_targets(state, ledger)
+            unreachable = [m for m in targets
+                           if self.world.find_region_route(state.map_name or "", (state.x, state.y), m) is None]
+            kept: List[Task] = []
+            for t in out:
+                if t.kind != "cut_tree":
+                    kept.append(t)
+                    continue
+                row = self.memory.macro.get(t.key) or {}
+                if str(row.get("outcome") or "") != "ok":
+                    kept.append(t)
+                    continue
+                if unreachable and self._cut_opens_target(t, state, unreachable):
+                    kept.append(t)
+                else:
+                    blocked[t.key] = "tree already cut; regrows on reload (opens nothing new now)"
+            out = kept
         return out, blocked
+
+    def _cut_targets(self, state: GameStateV2, ledger: ProgressLedger) -> List[str]:
+        """Maps the bot currently wants to reach (for cut-tree need checks)."""
+        out: List[str] = []
+        try:
+            nxt = self.planner.next_major_fight(ledger)
+            if nxt and nxt.get("map"):
+                out.append(str(nxt["map"]))
+        except Exception:
+            pass
+        try:
+            tm = self.planner.nearest_unvisited_landmark(ledger)
+            if tm:
+                out.append(str(tm))
+        except Exception:
+            pass
+        try:
+            hm = self.world.heal_map_for(state.map_name or ledger.map_name)
+            if hm:
+                out.append(str(hm))
+        except Exception:
+            pass
+        seen: Set[str] = set()
+        return [m for m in out if not (m in seen or seen.add(m))]
+
+    def _cut_opens_target(self, t: Task, state: GameStateV2,
+                          unreachable: List[str]) -> bool:
+        """True when cutting this tree makes one unreachable target reachable."""
+        mname = str(t.param_dict.get("map") or "")
+        xy = (int(t.param_dict.get("x") or 0), int(t.param_dict.get("y") or 0))
+        if not mname or mname not in self.world.maps:
+            return False
+        key = (mname, xy[0], xy[1])
+        was = key in self.world.cut_trees
+        self.world.mark_cut_tree(mname, xy)
+        try:
+            for target in unreachable:
+                if self.world.find_region_route(state.map_name or "", (state.x, state.y), target) is not None:
+                    return True
+        finally:
+            if not was:
+                self.world.cut_trees.discard(key)
+                self.world._apply_cut_tree_caches()
+        return False
 
     def _loss_review_needed(self) -> bool:
         for row in list(self.recent_outcomes)[-8:]:
