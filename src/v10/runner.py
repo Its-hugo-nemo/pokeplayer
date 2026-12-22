@@ -642,7 +642,10 @@ class EngineV10:
             # Case list left open after teaching HM01 Cut: CB2 is neither
             # Overworld nor Bag, so it decodes OTHER_MENU).  A here re-opens
             # the context/party menu, so only B is safe.  Warp/menu fades read
-            # OTHER_MENU briefly too, so require the screen to persist first.
+            # OTHER_MENU briefly too, so require the same map to persist first.
+            if state.map_name != getattr(self, "_other_menu_map", None):
+                self._other_menu_ticks = 0
+            self._other_menu_map = state.map_name
             self._other_menu_ticks += 1
             if self._other_menu_ticks < 3:
                 try:
