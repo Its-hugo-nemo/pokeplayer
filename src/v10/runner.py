@@ -1655,7 +1655,8 @@ class EngineV10:
         if self.memory is not None:
             targets = self._cut_targets(state, ledger)
             unreachable = [m for m in targets
-                           if self.world.find_region_route(state.map_name or "", (state.x, state.y), m) is None]
+                           if m != (state.map_name or "")
+                           and self.world.find_region_route(state.map_name or "", (state.x, state.y), m) is None]
             kept: List[Task] = []
             for t in out:
                 if t.kind != "cut_tree":
@@ -1712,6 +1713,8 @@ class EngineV10:
         self.world.mark_cut_tree(mname, xy)
         try:
             for target in unreachable:
+                if target == (state.map_name or ""):
+                    continue
                 if self.world.find_region_route(state.map_name or "", (state.x, state.y), target) is not None:
                     return target
         finally:
