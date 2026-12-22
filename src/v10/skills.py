@@ -1460,6 +1460,38 @@ class CutTreeSkill:
                             progress=status in ("ok", "map_changed"), state=ctx.state)
 
 
+_VERMILION_CAN_TILES = {cid: (1 + 2 * ((cid - 1) % 5), 10 + 2 * ((cid - 1) // 5))
+                        for cid in range(1, 16)}
+
+
+def _vermilion_can_neighbors(cid: int) -> List[int]:
+    """Grid neighbours (right, left, down, up) of trash can ``cid`` 1..15."""
+    col, row = (cid - 1) % 5, (cid - 1) // 5
+    out: List[int] = []
+    for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        c, r = col + dc, row + dr
+        if 0 <= c < 5 and 0 <= r < 3:
+            out.append(r * 5 + c + 1)
+    return out
+
+
+_VERMILION_CAN_NEIGHBORS = {cid: _vermilion_can_neighbors(cid) for cid in range(1, 16)}
+
+
+def _classify_vermilion_can_message(text: str) -> str:
+    """Classify the gym trash-can sign message (pret/pokefirered texts)."""
+    t = (text or "").lower()
+    if "second electric lock" in t:
+        return "second"
+    if "locks were reset" in t or "electric locks were reset" in t:
+        return "reset"
+    if "first electric lock" in t or "switch under the trash" in t:
+        return "first"
+    if "only trash here" in t:
+        return "nope"
+    return ""
+
+
 class ChallengeSkill:
     name = "challenge"
     max_steps_budget = 500
@@ -1471,6 +1503,184 @@ class ChallengeSkill:
         self.order = order
         self._nav: Optional[NavigateSkill] = None
         self.talks = 0
+        # Vermilion gym trash-can switch puzzle state (see _vermilion_puzzle).
+        self._pz_phase: Optional[str] = None
+        self._pz_queue: List[int] = []
+        self._pz_first = 0
+        self._pz_empty = 0
+        self._pz_nopes = 0
+        self._pz_rescans = 0
+        self._pz_solved = False
+
+    @staticmethod
+    def _open_vermilion_beams(world: Any) -> None:
+        """Treat the solved gym electric beams (row 6-7, x 3..7) as floor.
+
+        The static map pack was built from the on-state metatiles; SetBeamsOff
+        turns them into walkable floor tiles (collision 0).
+        """
+        m = world.maps.get("VermilionCity_Gym")
+        if m is None:
+            return
+        changed = False
+        for y in (6, 7):
+            if y < len(m.collision):
+                row = m.collision[y]
+                if len(row) >= 8 and row[3:8] != "00000":
+                    m.collision[y] = row[:3] + "00000" + row[8:]
+                    changed = True
+        if changed:
+            world._invalidate_region_caches("VermilionCity_Gym")
+            world._apply_cut_tree_caches()
+
+    def _inspect_trash_can(self, ctx: SkillContext) -> Tuple[GameStateV2, str]:
+        """Press A on a trash can and read every message box to the end."""
+        _, s = ctx.driver.tap_button("A", max_frames=45)
+        texts: List[str] = []
+        for _ in range(8):
+            d = str(s.dialogue or "").strip()
+            if d and d not in texts:
+                texts.append(d)
+            if s.in_battle:
+                break
+            if s.ui_screen == "OVERWORLD" and not s.field_locked and not d:
+                break
+            if not d:
+                # Script lock still settling / next page not printed: wait, no input.
+                _, s = ctx.driver.wait_until(
+                    lambda q: q.in_battle or bool(str(q.dialogue or "").strip())
+                    or (q.ui_screen == "OVERWORLD" and not q.field_locked),
+                    max_frames=45)
+                d = str(s.dialogue or "").strip()
+                if d and d not in texts:
+                    texts.append(d)
+                if s.in_battle:
+                    break
+                if s.ui_screen == "OVERWORLD" and not s.field_locked and not d:
+                    break
+            # Advance the current text page.
+            _, s = ctx.driver.tap_button("A", max_frames=45)
+            if s.in_battle:
+                break
+        ctx.state = s
+        return s, " ".join(texts)
+
+    def _vermilion_puzzle(self, ctx: SkillContext, st: GameStateV2) -> Optional[SkillOutcome]:
+        """Lt. Surge gym double-lock: find switch 1 anywhere, then try its neighbours.
+
+        pret/pokefirered: SetVermilionTrashCans picks can 1..15 randomly, the
+        second switch is a grid neighbour of the first, a wrong second can resets
+        both locks and rerolls.  Aim for trainer reachable -> None.
+        """
+        world = ctx.world
+        if world.maps.get("VermilionCity_Gym") is None:
+            return None
+        if self._pz_phase is None:
+            self._pz_phase = "scan"
+            self._pz_queue = list(range(1, 16))
+            self._pz_first = 0
+            self._pz_empty = 0
+            self._pz_nopes = 0
+            self._pz_rescans = 0
+        if not self._pz_queue:
+            # Full scan saw only "Nope!": locks were already open (resume after solve).
+            self._open_vermilion_beams(world)
+            self._pz_solved = True
+            return None
+        can = self._pz_queue[0]
+        cxy = _VERMILION_CAN_TILES[can]
+        dist = abs(int(st.x) - cxy[0]) + abs(int(st.y) - cxy[1])
+        if dist != 1:
+            avoid = _visible_object_avoid(st, world)
+            adj = world.path_to_adjacent("VermilionCity_Gym", (int(st.x), int(st.y)), cxy,
+                                         avoid_warps=True, avoid=avoid,
+                                         fallback_without_avoid=True)
+            if adj is None:
+                if self._pz_phase == "second" and len(self._pz_queue) > 1:
+                    self._pz_queue.pop(0)
+                    return SkillOutcome("running", f"switch can {can} unreachable; next",
+                                        f"pz:skip:{can}", progress=False, state=st)
+                return SkillOutcome("failed", f"trash can {can} at {cxy} unreachable on VermilionCity_Gym",
+                                    "pz:nopath", reason="no_local_path", required_state="route")
+            path, face = adj
+            if path:
+                status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
+                return SkillOutcome("running", f"walking to trash can {can}: {detail}",
+                                    f"pz:walk:{can}:{st.x}:{st.y}",
+                                    progress=status in ("ok", "map_changed"), state=ctx.state)
+            if st.facing != face:
+                _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+                ctx.state = s2
+                return SkillOutcome("running", f"facing trash can {can}", f"pz:face:{can}",
+                                    progress=True, state=s2)
+            return SkillOutcome("running", f"at trash can {can}", f"pz:at:{can}", state=st)
+        face = _dir_between((int(st.x), int(st.y)), cxy)
+        if st.facing != face:
+            _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
+            ctx.state = s2
+            return SkillOutcome("running", f"facing trash can {can}", f"pz:face:{can}",
+                                progress=True, state=s2)
+        s, text = self._inspect_trash_can(ctx)
+        verdict = _classify_vermilion_can_message(text)
+        if s.in_battle:
+            return SkillOutcome("running", "battle started at gym puzzle", "pz:battle",
+                                progress=True, state=s)
+        if verdict == "second":
+            self._open_vermilion_beams(world)
+            self._pz_solved = True
+            self._pz_phase = "done"
+            self._pz_queue = []
+            return SkillOutcome("running", "second electric lock opened; motorized door open",
+                                "pz:solved", progress=True, state=s)
+        if verdict == "reset":
+            self._pz_phase = "scan"
+            self._pz_queue = list(range(1, 16))
+            self._pz_first = 0
+            self._pz_nopes = 0
+            return SkillOutcome("running", "wrong can: electric locks reset; rescanning all cans",
+                                "pz:reset", progress=False, state=s)
+        if verdict == "first":
+            self._pz_first = can
+            self._pz_phase = "second"
+            self._pz_queue = list(_VERMILION_CAN_NEIGHBORS[can])
+            self._pz_empty = 0
+            return SkillOutcome("running",
+                                f"first electric lock opened at can {can}; probing neighbors {self._pz_queue}",
+                                "pz:first", progress=True, state=s)
+        if verdict == "":
+            self._pz_empty += 1
+            if self._pz_empty <= 2:
+                return SkillOutcome("running", f"trash can {can} gave no message; retrying",
+                                    f"pz:empty:{can}", progress=False, state=s)
+        if verdict == "nope":
+            self._pz_nopes += 1
+        self._pz_empty = 0
+        self._pz_queue.pop(0)
+        if not self._pz_queue:
+            if self._pz_phase == "second":
+                self._pz_phase = "scan"
+                self._pz_queue = list(range(1, 16))
+                self._pz_nopes = 0
+            elif self._pz_nopes >= 15:
+                # All 15 cans answered "Nope!": both locks were already open
+                # (resumed after solving); beams are passable floor now.
+                self._open_vermilion_beams(world)
+                self._pz_solved = True
+                return None
+            else:
+                # Missing/unreadable messages: verify with another clean scan
+                # instead of pretending the door is open.
+                self._pz_rescans += 1
+                if self._pz_rescans > 2:
+                    return SkillOutcome("failed", "gym trash cans gave no readable message after repeated scans",
+                                        "pz:nomessage", reason="no_local_path", required_state="route")
+                self._pz_phase = "scan"
+                self._pz_queue = list(range(1, 16))
+                self._pz_nopes = 0
+                return SkillOutcome("running", "trash-can messages missed; rescanning all cans",
+                                    "pz:rescan", progress=False, state=s)
+        return SkillOutcome("running", f"trash can {can}: {verdict or 'no message'}; moving on",
+                            f"pz:nope:{can}", progress=False, state=s)
 
     def step(self, ctx: SkillContext) -> SkillOutcome:
         """Advance the challenge skill; postcondition: a trainer battle starts (in_battle) or the dialogue advances."""
@@ -1496,6 +1706,13 @@ class ChallengeSkill:
         target = (int(npc["x"]), int(npc["y"]))
         adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), target, avoid_warps=True,
                                          avoid=_visible_object_avoid(st, ctx.world))
+        if adj is None and self.map_name == "VermilionCity_Gym" and not self._pz_solved:
+            out = self._vermilion_puzzle(ctx, st)
+            if out is not None:
+                return out
+            st = ctx.state or st
+            adj = ctx.world.path_to_adjacent(self.map_name, (st.x, st.y), target, avoid_warps=True,
+                                             avoid=_visible_object_avoid(st, ctx.world))
         if adj is None:
             return SkillOutcome("failed", f"trainer at {target} unreachable on {self.map_name}", "challenge:nopath")
         path, face = adj
