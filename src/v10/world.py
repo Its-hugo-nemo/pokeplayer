@@ -1153,6 +1153,99 @@ class World:
         self._region_graph_cache = graph
         return graph
 
+    def reachable_region_nodes(self, from_map: str, from_xy: Optional[Tuple[int, int]]) -> Set[Tuple[str, int]]:
+        """All (map, region) graph nodes reachable from a tile.
+
+        Same traversal/filters as ``find_region_route`` (locked maps, banned
+        region edges, internal SCC hops) but walks the whole reachable subgraph
+        once.  Used by the planner to test whether cutting a tree opens
+        anything new without rebuilding caches per candidate.
+        """
+        if from_map not in self.maps or from_xy is None:
+            return set()
+        self._prune_blocked()
+        self._prune_banned_edges()
+        start_r = self.region_of(from_map, from_xy)
+        if start_r is None:
+            return set()
+        locked = frozenset(getattr(self, "locked_maps", set()) or ())
+        start = (str(from_map), start_r)
+        seen: Set[Tuple[str, int]] = {start}
+        stack = [start]
+        graph = self._build_region_graph()
+        while stack:
+            cur = stack.pop()
+            cur_map, cur_rid = cur
+            edges = list(graph.get(cur, []))
+            edges.extend(self._internal_region_edges(cur_map).get(cur_rid, []))
+            for e in edges:
+                if e.to_map in locked and e.to_map != from_map:
+                    continue
+                nxt = (e.to_map, e.to_region)
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    def cut_tree_opens_route(self, map_name: str, xy: Tuple[int, int],
+                             reachable: Optional[Set[Tuple[str, int]]] = None,
+                             from_map: Optional[str] = None,
+                             from_xy: Optional[Tuple[int, int]] = None) -> bool:
+        """True when cutting the tree at ``xy`` opens a path toward another map.
+
+        Cut trees regrow whenever the map reloads, so only cut one that
+        actually gates progress: one adjacent tile must be reachable now, the
+        opposite side's region must not be reachable, and that blocked side must
+        connect onward (warp/border) to a different map.  Trees touching one
+        region only, or opening a same-map dead-end pocket with no onward
+        connection, return False.
+        """
+        mname = str(map_name)
+        m = self.maps.get(mname)
+        if m is None:
+            return False
+        if reachable is None:
+            if from_map is None or from_xy is None:
+                return False
+            reachable = self.reachable_region_nodes(from_map, from_xy)
+        tr = self.regions(mname)["tile_region"]
+        x, y = int(xy[0]), int(xy[1])
+        nbr_regs: Set[int] = set()
+        for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            nx, ny = x + dx, y + dy
+            if not m.walkable(nx, ny):
+                continue
+            r = tr.get((nx, ny))
+            if r is not None:
+                nbr_regs.add(r)
+        if len(nbr_regs) < 2:
+            return False
+        reach_r = {r for r in nbr_regs if (mname, r) in reachable}
+        unreach_r = nbr_regs - reach_r
+        if not reach_r or not unreach_r:
+            return False
+        locked = frozenset(getattr(self, "locked_maps", set()) or ())
+        base_map = str(from_map or map_name)
+        graph = self._build_region_graph()
+        stack = [(mname, r) for r in unreach_r]
+        seen = set(stack)
+        while stack:
+            cur = stack.pop()
+            cur_map, cur_rid = cur
+            if cur_map != mname:
+                return True
+            edges = list(graph.get(cur, []))
+            edges.extend(self._internal_region_edges(cur_map).get(cur_rid, []))
+            for e in edges:
+                if e.to_map in locked and e.to_map != base_map:
+                    continue
+                nxt = (e.to_map, e.to_region)
+                if nxt in seen or nxt in reachable:
+                    continue
+                seen.add(nxt)
+                stack.append(nxt)
+        return False
+
     def find_region_route(
         self,
         from_map: str,
