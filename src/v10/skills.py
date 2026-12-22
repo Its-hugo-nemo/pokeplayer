@@ -2343,8 +2343,8 @@ class PCSkill:
             )
         self._exit_tries += 1
         if self._exit_tries > 4:
-            return SkillOutcome("done", "PC swap finished; PC UI close pending", "pc:swap:ok",
-                                progress=True, done=True, state=st)
+            return SkillOutcome("failed", f"could not close Bill's PC UI after {self._exit_tries} tries",
+                                "pc:exit:stuck", state=st)
         if st.ui_screen == "PC_STORAGE":
             ok, s, key = self._exit_storage_to_menu(ctx)
             ctx.state = s

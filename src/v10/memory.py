@@ -377,7 +377,12 @@ class ModelMemory:
                 val: Any = raw.get("bind_value", "")
                 if kind in ("map", "battle"):
                     val = str(val or "").strip()
-                    if world is not None and val and val not in getattr(world, "maps", {}):
+                    if not val:
+                        # An empty map/battle bind is evicted by the very next prune
+                        # (ledger.map_name != "") — reject it at add time instead.
+                        errors.append(f"lesson bind_kind {kind!r} requires a non-empty bind_value")
+                        continue
+                    if world is not None and val not in getattr(world, "maps", {}):
                         errors.append(f"lesson bind map {val!r} unknown")
                         continue
                 elif kind == "level":
@@ -436,6 +441,7 @@ class ModelMemory:
         if add_lessons:
             if ledger is not None:
                 self.prune(ledger, step)
+            added_ids: List[int] = []
             for les in add_lessons:
                 if len(self.lessons) >= MAX_LESSONS:
                     break
@@ -443,7 +449,8 @@ class ModelMemory:
                 les["id"] = self._next_lesson_id
                 self._next_lesson_id += 1
                 self.lessons.append(les)
-            applied["lessons_add"] = [l["id"] for l in self.lessons[-len(add_lessons):]] if add_lessons else []
+                added_ids.append(les["id"])
+            applied["lessons_add"] = added_ids
         self.plan_version += 1
         self.updated_step = int(step)
         return applied, []
@@ -546,6 +553,7 @@ class ModelMemory:
                 "attempts": int(r.get("attempts", 0)),
                 "no_progress": int(r.get("no_progress", 0)),
                 "last_step": int(r.get("last_step", 0)),
+                "retry_after_step": int(r.get("retry_after_step", 0) or 0),
                 "outcome": r.get("outcome", ""),
                 "reason": r.get("reason", ""),
             })

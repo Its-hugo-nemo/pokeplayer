@@ -777,6 +777,14 @@ class World:
             self._region_cache.pop(str(map_name), None)
         self._region_graph_cache = None
         self._region_route_cache.clear()
+        # SCC region ids are renumbered when blocked tiles change; the internal
+        # edge dict is keyed on those ids (mirrors _apply_cut_tree_caches).
+        internal = getattr(self, "_internal_region_edge_cache", None)
+        if isinstance(internal, dict):
+            if map_name is None:
+                internal.clear()
+            else:
+                internal.pop(str(map_name), None)
 
     def _prune_blocked(self) -> int:
         """Drop runtime-blocking tiles past their TTL (strike-scaled)."""
@@ -809,7 +817,9 @@ class World:
             has_tea = any(str(getattr(it, "name", "") or "").strip().lower() == "tea"
                           and int(getattr(it, "qty", 0) or 0) > 0 for it in items)
         except Exception:
-            return set()
+            # Fail closed: without a readable bag keep Saffron locked (fail-open
+            # set() routed the bot back into the guard-dialogue bounce loop).
+            return {n for n in self.maps if n == "SaffronCity" or n.startswith("SaffronCity_")}
         if has_tea:
             return set()
         return {n for n in self.maps if n == "SaffronCity" or n.startswith("SaffronCity_")}

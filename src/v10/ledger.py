@@ -174,7 +174,7 @@ class ProgressLedger:
             badges=badges,
             has_pokedex=bool(state.progression.has_pokedex or _flag(flags, 0x829)),
             game_clear=_flag(flags, FLAG_SYS_GAME_CLEAR),
-            party_species=[int(p.species_id) for p in state.party],
+            party_species=[int(p.species_id) for p in state.party if not getattr(p, "is_egg", False)],
             party_levels=[int(p.level) for p in state.party if not getattr(p, "is_egg", False)],
             owned_species=owned,
             seen_species=seen | owned,

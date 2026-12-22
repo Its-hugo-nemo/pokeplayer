@@ -112,9 +112,30 @@ class PartyMenuActuator:
     def _read(self) -> GameStateV2:
         return self.driver.decoder.read_state()
 
-    @classmethod
-    def overlay_open(cls, st: GameStateV2) -> bool:
-        return cls.OVERLAY_TEXT in str(getattr(st, "dialogue", "") or "").lower()
+    def overlay_open(self, st: GameStateV2) -> bool:
+        if self.OVERLAY_TEXT in str(getattr(st, "dialogue", "") or "").lower():
+            return True
+        # The "Do what with this PKMN?" window is also readable from the game's
+        # own sPartyMenuInternal: windowId[0] != 0xFF and numActions > 0
+        # (struct PartyMenuInternal: task+exitCallback+bitfield = 0x0C,
+        # windowId[3] at +0x0C, actions[8] at +0x0F, numActions at +0x17).
+        # Dialogue-only detection flaked in battle switch confirm (re-A/nooverlay).
+        try:
+            dec = self.driver.decoder
+            syms = getattr(dec, "symbols", None)
+            bus = getattr(dec, "bus", None)
+            if syms is None or bus is None:
+                return False
+            base = syms.get("sPartyMenuInternal", 0)
+            if not base:
+                return False
+            ptr = int.from_bytes(bus.read_bytes(base, 4), "little")
+            if not ptr:
+                return False
+            raw = bus.read_bytes(ptr, 0x18)
+            return len(raw) >= 0x18 and raw[0x0C] != 0xFF and raw[0x17] > 0
+        except Exception:
+            return False
 
     @staticmethod
     def is_forced_menu(st: GameStateV2) -> bool:
@@ -682,6 +703,16 @@ class BagMenuFSM:
         target_idx = next((i for i, it in enumerate(items) if it.item_id == item_id), -1)
         if target_idx < 0:
             return MenuResult(False, "FAILED", f"item_id {item_id} not found in pocket {pocket_names[pocket_idx]}.", st)
+        if pocket_idx == 4:
+            # Berry Pouch has its own ListMenu; gBagMenuState.cursorPos only has
+            # 3 live entries, so cursor_pos[4] is a 0 placeholder forever and the
+            # verified loop timed out.  Steer clamped blind instead.
+            for _ in range(len(items)):
+                self.driver.tap_button("UP", max_frames=12)
+            for _ in range(target_idx):
+                self.driver.tap_button("DOWN", max_frames=12)
+            return MenuResult(True, "OK", f"Steered Berry Pouch cursor to item index {target_idx} (blind).",
+                              self.driver.decoder.read_state())
 
         def _cur(s: GameStateV2) -> int:
             if pocket_idx == 3:
@@ -1175,7 +1206,10 @@ class ShopFSM:
         _advance_frames(self.driver, 10)
 
         st = self.driver.decoder.read_state()
-        if st.bag.item_qty(item_id) > qty_before or st.progression.money < money_before:
+        # Require the requested item to have increased: a money drop alone can be
+        # the neighbouring item (the UP/DOWN steering above is unverified) and used
+        # to report "Bought item x0".
+        if st.bag.item_qty(item_id) > qty_before:
             bought = st.bag.item_qty(item_id) - qty_before
             spent = money_before - st.progression.money
             # Dismiss "Here you go!" screen and return cleanly to the item list.
@@ -1367,6 +1401,11 @@ class PCStorageFSM:
         st = self._read_boxes()
         if st.ui_screen != "PC_STORAGE":
             return MenuResult(False, "FAILED", f"Expected PC_STORAGE, got {st.ui_screen}.", st)
+        if not (1 <= int(box_slot) <= 30):
+            # The cursor walk below clamps to 0..29; an out-of-range slot would
+            # then compare against a slot that can never be present and report
+            # success on the first poll.
+            return MenuResult(False, "FAILED", f"Box slot {box_slot} out of range 1..30.", st)
         before_count = len(st.party)
         if before_count >= 6:
             return MenuResult(False, "FAILED", "Party already full (6/6).", st)

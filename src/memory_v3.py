@@ -44,7 +44,7 @@ _CONTROL_NOTE_RE = re.compile(
     # V8.1: the strategist also wrote its own control/strategy-state panic notes
     # ("soft-locked/cycling; avoid re-entry", "DO NOT enter door (16,13)", "delivery stalled;
     # pivot to exploration"). They are not game facts and scared the agent away from the lab.
-    r"|soft[-\s]?lock|interaction\s+loop|loop\s+persists|\bcycling\b|\bstalled\b"
+    r"|soft[-\s]?lock|interaction\s+loop|loop\s+persists|\bstalled\b"
     r"|pivot\s+(?:to|cleanly)|do\s+not\s+(?:enter|attempt|cross|re-?enter)"
     # Notes that order the agent off a tool/action are also control state, not game
     # facts ("DO NOT use 'enter_door' at (5,51) ... triggers a cycle"): they kept
@@ -60,7 +60,7 @@ _CONTROL_NOTE_RE = re.compile(
     # grass_1 is unproductive", "Avoid grass_1 ... flagged as unproductive", "Transition
     # zone loop ... Do not 'explore_frontier' here"). A wild patch is never a game fact
     # that it yields nothing; reject these strategy-state notes at add time.
-    r"|unproductive|transition\s+zone|do\s+not\s+['\"`]\w+|\bgateway\b"
+    r"|unproductive|transition\s+zone|do\s+not\s+['\"`]\w+"
     # V9.1: false game claims / stale patrol conclusions written as "facts":
     # wild Pokemon battles never give money, and one empty patrol does not mean avoid a patch.
     r"|grind(?:ing)?\s+money|farm(?:ing)?\s+money|money\s+from\s+wild|wild\s+\w+\s+give\s+money"

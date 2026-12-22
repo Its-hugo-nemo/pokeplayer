@@ -273,7 +273,11 @@ def choose_battle_action(
                 return {"tool": "battle_move", "slot": int(best_chip["slot"])}, \
                     f"chip {best_chip.get('move', 'move')} to catch window (enemy {enemy_hp:g}%)"
             # Nothing that can chip without a KO: throwing now beats a KO.
-            return {"tool": "battle_catch", "ball_item_id": ball}, "no safe chip: throw ball now"
+            # With no advisory at all (advisor raised / rom_ref missing) we cannot
+            # tell a safe chip from a KO: fall through to the move chooser rather
+            # than throwing at full HP (or Struggling).
+            if adv:
+                return {"tool": "battle_catch", "ball_item_id": ball}, "no safe chip: throw ball now"
 
     # 2. Flee from wild battles when the task says flee.
     if wild and intent == "flee" and allow_run:
@@ -296,6 +300,13 @@ def choose_battle_action(
             return {"tool": "battle_switch", "slot": int(tgt.slot)}, f"no damaging PP: switch to {tgt.species}"
         for m in _move_entries(adv):
             return {"tool": "battle_move", "slot": int(m["slot"])}, "no damaging move: use status move"
+        if not adv:
+            # Advisor unavailable: choose the first move slot that still has PP
+            # instead of Struggling.
+            for idx, mid in enumerate(getattr(active, "move_ids", []) or []):
+                pps = getattr(active, "pp", []) or []
+                if int(mid or 0) > 0 and idx < len(pps) and int(pps[idx] or 0) > 0:
+                    return {"tool": "battle_move", "slot": idx + 1}, "advisor unavailable: move with PP"
         return {"tool": "battle_struggle"}, "no usable moves: struggle"
 
     # 5. Bad matchup: switch once if a bench mon is clearly better and safe.

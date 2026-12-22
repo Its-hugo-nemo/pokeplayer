@@ -220,7 +220,7 @@ def main() -> int:
                                          "lessons": list(getattr(plan_mem, "lessons", []) or [])[-12:],
                                          "plan_version": int(getattr(plan_mem, "plan_version", 0) or 0),
                                          "updated_step": int(getattr(plan_mem, "updated_step", 0) or 0),
-                                         "macro": plan_mem.macro_summary() if hasattr(plan_mem, "macro_summary") else {}}
+                                         "macro": ({row["task_key"]: row for row in plan_mem.macro_summary()} if hasattr(plan_mem, "macro_summary") else {})}
                         except Exception:
                             plan_info = {}
                     goals_info = {}
@@ -300,7 +300,10 @@ def main() -> int:
         print("[v10] interrupted")
     finally:
         frame_stop.set()
-        engine.save_persist()
+        try:
+            engine.save_persist()
+        except Exception as exc:
+            print(f"[v10] save_persist failed: {type(exc).__name__}: {exc}")
         try:
             engine.memory.save(args.state_dir)
         except Exception:

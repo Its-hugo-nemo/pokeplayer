@@ -968,7 +968,19 @@ class EngineV10:
                 st2 = self.decoder.read_state()
             except Exception:
                 st2 = st
-            self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=True, trainee_slot=self._even_trainee_slot(st2))
+            prev_skill = self.active_battle
+            if prev_skill is not None:
+                # Keep per-battle state across loop escapes (switch_rejects, heal_fail,
+                # turns, switches, _lead_split_done, _trainee_attempted).  Recreating
+                # BattleSkill here let the rejected slot be retried and re-armed the
+                # lead-split switch on every escape.
+                prev_skill.intent = intent
+                prev_skill.catch_species_id = target_species
+                prev_skill.allow_run = True
+                prev_skill.trainee_slot = self._even_trainee_slot(st2)
+                self.active_battle = prev_skill
+            else:
+                self.active_battle = BattleSkill(intent=intent, catch_species_id=target_species, allow_run=True, trainee_slot=self._even_trainee_slot(st2))
             return self._tick_tail(st2, "running", f"loop escape: {decision.reason}", "battle",
                                    action_key=f"battle:unstick:{self._battle_escape_count}", progress=True,
                                    extra_checkpoint=False, task=pre_task)
@@ -1102,9 +1114,11 @@ class EngineV10:
                 self._recent_tick_sigs.clear()
             # Text-box ticks are still bounded by _record_textbox_dry_press (3 rounds
             # of MAX_TEXTBOX_DRY_A, then drop task + B), so they stay out of the
-            # signature deque without wiping the rest of the window.
+            # signature deque while a task is active (a dropped task clears the flag
+            # next tick and the watchdog then owns the unresponsive text box).
             textbox_tick = (res.skill == "overworld_screen"
-                            and st.ui_screen in ("OVERWORLD", "OTHER_MENU", "DIALOGUE"))
+                            and st.ui_screen in ("OVERWORLD", "OTHER_MENU", "DIALOGUE")
+                            and self.active_task is not None)
             if not textbox_tick:
                 self._recent_tick_sigs.append(sig)
             sigs = list(self._recent_tick_sigs)
@@ -1809,6 +1823,9 @@ class EngineV10:
             cands, blocked = self._build_decision_candidates(state, ledger, state_fp)
         except Exception:
             return None
+        # Guard retry cooldowns ("retry cooldown after failures") are intentionally
+        # NOT lifted here: tests require a repeatedly failing task to stay paused
+        # (max_task_retries), and only macro-gated "repeated" candidates rotate.
         pool = [t for t in (self._last_raw_candidates or [])
                 if t.key in blocked and str(blocked.get(t.key, "")).startswith("repeated")]
         if not pool or self._recovery_left <= 0:

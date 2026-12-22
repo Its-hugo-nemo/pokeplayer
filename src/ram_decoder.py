@@ -483,7 +483,18 @@ class FairPlayRAMDecoder:
         avatar_flags = b1[10][0x00]
         is_surfing = bool(avatar_flags & 0x08)
         on_bike = bool(avatar_flags & 0x06)
-        facing_dir = FACING_MAP.get(b1[10][0x04] & 0x0F, "DOWN")
+        # Player facing lives in gObjectEvents[gPlayerAvatar.objectEventId].facingDirection
+        # (PlayerAvatar+0x05 = objectEventId; ObjectEvent+0x18 = facingDirection nibble).
+        # Reading PlayerAvatar+0x04 returned spriteId instead, producing a random
+        # direction (and a stale DOWN fallback).
+        facing_dir = "DOWN"
+        try:
+            oe_id = int(b1[10][0x05] & 0x3F)
+            oe_off = oe_id * 0x24 + 0x18
+            if 0 <= oe_off < len(b1[15]):
+                facing_dir = FACING_MAP.get(b1[15][oe_off] & 0x0F, "DOWN")
+        except Exception:
+            pass
 
         naming_ptr = struct.unpack("<I", b1[18])[0]
         oak_speech_ptr = struct.unpack("<I", b1[19])[0]
@@ -532,7 +543,10 @@ class FairPlayRAMDecoder:
         # pocket -> got bagOpen (0/1), so selecting the Poke Balls pocket "failed".)
         bag_pos_raw = b1[17]
         if len(bag_pos_raw) >= 20:
-            bag.active_pocket = min(2, struct.unpack_from("<H", bag_pos_raw, 6)[0])
+            # gBagMenuState.pocket is 0-based with 5 values: 0 items, 1 key items,
+            # 2 poke balls, 3 TM case, 4 berry pouch.  Clamping to 2 made pockets
+            # 3/4 (TM Case open check, Berry Pouch) unobservable.
+            bag.active_pocket = min(4, struct.unpack_from("<H", bag_pos_raw, 6)[0])
             scroll3 = list(struct.unpack_from("<3H", bag_pos_raw, 8))
             cursor3 = list(struct.unpack_from("<3H", bag_pos_raw, 14))
             bag.scroll_pos = scroll3 + [0, 0]
