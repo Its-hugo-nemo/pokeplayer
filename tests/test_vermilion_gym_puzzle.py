@@ -144,3 +144,27 @@ def test_puzzle_second_lock_opens_beams_and_solves():
     assert "second electric lock" in out.detail
     assert sk._pz_solved is True
     assert world.path_to_adjacent("VermilionCity_Gym", (5, 11), (5, 2), avoid_warps=True) is not None
+
+
+def test_blocked_tile_avoided_not_rewalked():
+    """Regression: remembered blocker (6,13) must route around, not repeat into it."""
+    world = World.load()
+    world.note_blocked("VermilionCity_Gym", (6, 13))
+    st = make_state(map_name="VermilionCity_Gym", x=5, y=13, party=[make_mon(level=20)])
+    st.visible_objects = []
+    sk = ChallengeSkill(416, "VermilionCity_Gym", "gym", 3)
+    sk._pz_phase = "scan"
+    sk._pz_queue = [9, 10, 11, 12, 13, 14, 15]
+    calls = []
+
+    class _D:
+        def read_state(self):
+            return st
+
+        def walk_step(self, step):
+            calls.append(step)
+            return type("R", (), {"state": st, "reason": "BLOCKED", "steps_completed": 0})()
+
+    ctx = _ctx(world, _D(), st)
+    sk._vermilion_puzzle(ctx, st)
+    assert calls and calls[0].target_xy != (6, 13)

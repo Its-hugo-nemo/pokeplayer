@@ -1592,9 +1592,16 @@ class ChallengeSkill:
         dist = abs(int(st.x) - cxy[0]) + abs(int(st.y) - cxy[1])
         if dist != 1:
             avoid = _visible_object_avoid(st, world)
+            # Avoid known/runtime-blocked and NPC tiles first; only fall back to
+            # the raw map when no avoiding path exists (fallback inside
+            # path_to_adjacent prefers a shorter path that ignores `avoid`,
+            # which walked straight into the remembered blocker at (6,13)).
             adj = world.path_to_adjacent("VermilionCity_Gym", (int(st.x), int(st.y)), cxy,
                                          avoid_warps=True, avoid=avoid,
-                                         fallback_without_avoid=True)
+                                         fallback_without_avoid=False)
+            if adj is None:
+                adj = world.path_to_adjacent("VermilionCity_Gym", (int(st.x), int(st.y)), cxy,
+                                             avoid_warps=True)
             if adj is None:
                 if self._pz_phase == "second" and len(self._pz_queue) > 1:
                     self._pz_queue.pop(0)
@@ -1607,7 +1614,8 @@ class ChallengeSkill:
                 status, _m, _n, detail = _walk_tiles(ctx, path, limit=8)
                 return SkillOutcome("running", f"walking to trash can {can}: {detail}",
                                     f"pz:walk:{can}:{st.x}:{st.y}",
-                                    progress=status in ("ok", "map_changed"), state=ctx.state)
+                                    progress=status in ("ok", "map_changed") or status == "blocked",
+                                    state=ctx.state)
             if st.facing != face:
                 _, s2 = ctx.driver.press_and_wait([face], hold_frames=10, release_frames=6, max_frames=24)
                 ctx.state = s2
