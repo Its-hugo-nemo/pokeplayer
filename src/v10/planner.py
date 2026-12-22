@@ -456,10 +456,10 @@ class Planner:
                 if cur_map in w.maps:
                     # Only trees that gate progress are candidates.  Cut trees
                     # regrow on every map reload, so sweeping every CutTree object
-                    # re-cut the same respawned trees for days; require one side
-                    # reachable now, the other side blocked, and the blocked side
-                    # connecting onward to another map (warp/border).
-                    reach_nodes = w.reachable_region_nodes(cur_map, cur_xy)
+                    # re-cut the same respawned trees for days; structural_cut_trees
+                    # is the static set whose removal opens a route to another map
+                    # (runtime blocked tiles / position can no longer flip it).
+                    structural_cuts = w.structural_cut_trees()
                     for mname, mm in w.maps.items():
                         for o in getattr(mm, "objects", []) or []:
                             if "CutTree" not in str(getattr(o, "script", "") or ""):
@@ -467,7 +467,7 @@ class Planner:
                             txy = (int(getattr(o, "x", 0) or 0), int(getattr(o, "y", 0) or 0))
                             if (mname, txy[0], txy[1]) in cut_done:
                                 continue
-                            if not w.cut_tree_opens_route(mname, txy, reach_nodes, from_map=cur_map):
+                            if (mname, txy[0], txy[1]) not in structural_cuts:
                                 continue
                             approach = None
                             if mname == cur_map:

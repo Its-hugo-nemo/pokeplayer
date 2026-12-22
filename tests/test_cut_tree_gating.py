@@ -36,9 +36,19 @@ def test_structural_gate_trees_still_offered():
     assert ("VermilionCity", 19, 24) in targets   # opens Vermilion Gym
 
 
-def test_cut_tree_opens_route_helper_semantics():
-    reach = WORLD.reachable_region_nodes("CeruleanCity", (39, 30))
-    assert WORLD.cut_tree_opens_route("VermilionCity", (19, 24), reach) is True
-    assert WORLD.cut_tree_opens_route("Route25", (30, 3), reach) is False
-    # both sides of the Route 9 tree are already reachable from Cerulean
-    assert WORLD.cut_tree_opens_route("Route9", (2, 8), reach) is False
+def test_structural_cut_trees_is_static_and_position_independent():
+    s = WORLD.structural_cut_trees()
+    assert ("VermilionCity", 19, 24) in s      # opens Vermilion Gym
+    assert ("Route2", 11, 13) in s             # opens Mt Moon / Pallet side
+    assert ("Route25", 30, 3) not in s         # dead-end tree
+    assert ("Route9", 2, 8) not in s           # pocket reachable another way
+    assert ("CeruleanCity", 26, 32) not in s
+    # A runtime-blocked tile / another position must not flip the verdict.
+    WORLD.note_blocked("CeruleanCity", (39, 20))
+    try:
+        st = make_state(map_name="Route9", x=2, y=10,
+                        party=[make_mon(level=20, moves=["Tackle", "Cut"])])
+        assert ("Route9", 2, 8) not in _cut_targets(st)
+        assert ("Route9", 2, 8) not in WORLD.structural_cut_trees()
+    finally:
+        WORLD.clear_blocked("CeruleanCity")
