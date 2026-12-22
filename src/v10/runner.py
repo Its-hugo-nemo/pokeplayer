@@ -274,6 +274,13 @@ class EngineV10:
         if self._loaded_ledger_persist is not None and prev is None:
             ledger.restore_persist(self._loaded_ledger_persist)
         ledger.step = self.step_count
+        try:
+            if not getattr(self, "_gym_beams_checked_thunder", False):
+                from .skills import ChallengeSkill
+                if ChallengeSkill.open_beams_if_gym_cleared(self.world, ledger):
+                    self._gym_beams_checked_thunder = True
+        except Exception:
+            pass
         # Track last wild species for reporting.
         if state.in_battle and state.battle is not None and state.battle.battle_type == "WILD" and state.battle.visible_enemies:
             ledger.last_wild_species = int(state.battle.visible_enemies[0].species_id)
@@ -1624,104 +1631,15 @@ class EngineV10:
                     else:
                         kept.append(t)
                 out = kept
-        # Progression-unlock ordering (after guard/cooldown filtering): when an
-        # HM Cut quest or a cut_tree that has not already been cleared is
-        # executable now, list it first.  Do NOT hide the other candidates:
-        # cut trees regrow on every map reload, so a tree whose macro outcome is
-        # already "ok" is traversal maintenance, not an unlock.  Treating any
-        # offered cut_tree as an exclusive unlock hid every goal candidate and
-        # looped the bot between the same respawned trees for days.
-        def _is_unlock(t: Task) -> bool:
-            if t.kind == "quest" and t.param_dict.get("id") == "hm_cut":
-                return True
-            if t.kind != "cut_tree":
-                return False
-            row = None
-            if self.memory is not None:
-                row = self.memory.macro.get(t.key)
-            return str((row or {}).get("outcome") or "") != "ok"
-
-        unlock = [t for t in out if _is_unlock(t)]
+        # Progression-unlock priority (after guard/cooldown filtering): when an
+        # HM Cut quest or cut_tree is actually executable now, lead with it and
+        # hide grinding so the bot unlocks first.  If every unlock candidate is
+        # blocked/paused, keep the normal candidate list (never idle with no goal).
+        unlock = [t for t in out if t.kind == "cut_tree" or (t.kind == "quest" and t.param_dict.get("id") == "hm_cut")]
         if unlock:
-            rest = [t for t in out if t not in unlock]
-            out = unlock + rest
-        # A cut tree whose macro outcome is already "ok" was cut before and
-        # regrew on map reload.  Offer it only when cutting it actually opens a
-        # route to a target that is unreachable right now (next major fight,
-        # nearest unvisited landmark, heal map).  Otherwise the decider keeps
-        # re-picking respawned trees and leaves the map before the opened path
-        # is used, so the trees respawn and the loop never ends.
-        self._needed_cuts: List[Task] = []
-        if self.memory is not None:
-            targets = self._cut_targets(state, ledger)
-            unreachable = [m for m in targets
-                           if m != (state.map_name or "")
-                           and self.world.find_region_route(state.map_name or "", (state.x, state.y), m) is None]
-            kept: List[Task] = []
-            for t in out:
-                if t.kind != "cut_tree":
-                    kept.append(t)
-                    continue
-                row = self.memory.macro.get(t.key) or {}
-                if str(row.get("outcome") or "") != "ok":
-                    kept.append(t)
-                    continue
-                opened = self._cut_opens_target(t, state, unreachable) if unreachable else None
-                if opened is not None:
-                    kept.append(t)
-                    self._needed_cuts.append((targets.index(opened), t))
-                else:
-                    blocked[t.key] = "tree already cut; regrows on reload (opens nothing new now)"
-            out = kept
-            self._needed_cuts.sort(key=lambda pair: pair[0])
-            self._needed_cuts = [t for _, t in self._needed_cuts]
+            maint = [t for t in out if t.kind in ("heal", "restock")]
+            out = unlock + [t for t in maint if t not in unlock]
         return out, blocked
-
-    def _cut_targets(self, state: GameStateV2, ledger: ProgressLedger) -> List[str]:
-        """Maps the bot currently wants to reach (for cut-tree need checks)."""
-        out: List[str] = []
-        try:
-            nxt = self.planner.next_major_fight(ledger)
-            if nxt and nxt.get("map"):
-                out.append(str(nxt["map"]))
-        except Exception:
-            pass
-        try:
-            tm = self.planner.nearest_unvisited_landmark(ledger)
-            if tm:
-                out.append(str(tm))
-        except Exception:
-            pass
-        try:
-            hm = self.world.heal_map_for(state.map_name or ledger.map_name)
-            if hm:
-                out.append(str(hm))
-        except Exception:
-            pass
-        seen: Set[str] = set()
-        return [m for m in out if not (m in seen or seen.add(m))]
-
-    def _cut_opens_target(self, t: Task, state: GameStateV2,
-                          unreachable: List[str]) -> Optional[str]:
-        """Return the first unreachable target this cut makes reachable, else None."""
-        mname = str(t.param_dict.get("map") or "")
-        xy = (int(t.param_dict.get("x") or 0), int(t.param_dict.get("y") or 0))
-        if not mname or mname not in self.world.maps:
-            return None
-        key = (mname, xy[0], xy[1])
-        was = key in self.world.cut_trees
-        self.world.mark_cut_tree(mname, xy)
-        try:
-            for target in unreachable:
-                if target == (state.map_name or ""):
-                    continue
-                if self.world.find_region_route(state.map_name or "", (state.x, state.y), target) is not None:
-                    return target
-        finally:
-            if not was:
-                self.world.cut_trees.discard(key)
-                self.world._apply_cut_tree_caches()
-        return None
 
     def _loss_review_needed(self) -> bool:
         for row in list(self.recent_outcomes)[-8:]:
@@ -1944,22 +1862,6 @@ class EngineV10:
         if not cands:
             return {"task": None, "wait": False, "error": ""}
         by_key = {t.key: t for t in cands}
-        needed = [t for t in getattr(self, "_needed_cuts", []) if t.key in by_key]
-        if needed:
-            # Geometric prerequisite the decider cannot infer: the target is
-            # blocked by a respawned tree and cutting this one opens the route.
-            # The model kept choosing explore/catch/pc_swap that failed with
-            # "no static route" while this cut sat in the candidate list.
-            from types import SimpleNamespace
-            pick = needed[0]
-            prop = SimpleNamespace(
-                ok=True, order=pick.key,
-                why=f"route to the current target is blocked; cutting {pick.label} opens it",
-                team="", loss_review="", model="harness", latency_ms=0,
-                memory_patch={})
-            self._commit_commander_decision(prop, pick, held=False, error="",
-                                            state=state, ledger=ledger)
-            return {"task": pick, "wait": False, "error": ""}
         epoch = int(self._decision_seq)
         digest = self._build_commander_digest(state, ledger, cands, blocked, epoch)
         if self._commander_threaded:

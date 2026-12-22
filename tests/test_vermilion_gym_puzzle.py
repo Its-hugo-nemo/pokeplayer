@@ -168,3 +168,19 @@ def test_blocked_tile_avoided_not_rewalked():
     ctx = _ctx(world, _D(), st)
     sk._vermilion_puzzle(ctx, st)
     assert calls and calls[0].target_xy != (6, 13)
+
+
+def test_beams_reopened_after_thunder_badge_on_fresh_world():
+    """Restart after Surge: static pack has beams on; badge must reopen them."""
+    from src.v10.skills import ChallengeSkill as CS
+    world = World.load()
+    assert world.path_to_adjacent("VermilionCity_Gym", (5, 3), (5, 19), avoid_warps=True) is None
+
+    class _Ledger:
+        badges = ["Boulder", "Cascade", "Thunder"]
+
+        def trainer_defeated(self, tid):
+            return tid == 416
+
+    assert CS.open_beams_if_gym_cleared(world, _Ledger()) is True
+    assert world.path_to_adjacent("VermilionCity_Gym", (5, 3), (5, 19), avoid_warps=True) is not None

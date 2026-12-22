@@ -1513,6 +1513,25 @@ class ChallengeSkill:
         self._pz_solved = False
 
     @staticmethod
+    def open_beams_if_gym_cleared(world: Any, ledger: Any) -> bool:
+        """Re-open the Vermilion gym beam tiles when the badge/puzzle is done.
+
+        A process restart loads the static collision pack where the electric
+        beams are on-state walls.  After the puzzle is solved (or Lt. Surge is
+        beaten) the floor stays open in-game, so the router must match or the
+        bot is sealed in the back room ("no static route ... -> outside").
+        """
+        try:
+            badges = set(getattr(ledger, "badges", None) or [])
+            cleared = "Thunder" in badges or bool(
+                getattr(ledger, "trainer_defeated", lambda _i: False)(416))
+        except Exception:
+            cleared = False
+        if cleared:
+            ChallengeSkill._open_vermilion_beams(world)
+        return cleared
+
+    @staticmethod
     def _open_vermilion_beams(world: Any) -> None:
         """Treat the solved gym electric beams (row 6-7, x 3..7) as floor.
 
