@@ -435,9 +435,12 @@ class ModelMemory:
             self.team_plan = new_team
             applied["team_plan"] = new_team
         if remove_ids:
-            before = len(self.lessons)
-            self.lessons = [l for l in self.lessons if int(l.get("id", 0)) not in set(remove_ids)]
-            applied["lessons_remove"] = remove_ids[: max(0, before - len(self.lessons))]
+            before = self.lessons
+            before_ids = {int(l.get("id", 0)) for l in before}
+            self.lessons = [l for l in before if int(l.get("id", 0)) not in set(remove_ids)]
+            # Report ids actually removed, not a prefix of the requested list.
+            removed_ids = [int(i) for i in remove_ids if int(i) in before_ids]
+            applied["lessons_remove"] = removed_ids
         if add_lessons:
             if ledger is not None:
                 self.prune(ledger, step)
@@ -657,7 +660,7 @@ def commander_digest(
         step = int(getattr(ledger, "step", 0) or 0) or step
     except Exception:
         pass
-    step_for_prune = int((extra or {}).get("step", 0) or 0) or int(getattr(memory, "updated_step", 0) or 0)
+    step_for_prune = int((extra or {}).get("step", 0) or 0) or int(getattr(ledger, "step", 0) or 0) or int(getattr(memory, "updated_step", 0) or 0)
     if step_for_prune:
         memory.prune(ledger, step_for_prune)
 

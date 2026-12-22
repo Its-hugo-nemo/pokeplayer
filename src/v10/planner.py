@@ -373,7 +373,9 @@ class Planner:
             route = self.world.find_map_route(current_map, m) if current_map in self.world.maps else None
             if route is not None and (best is None or len(route) < best[0]):
                 best = (len(route), m)
-        return best[1] if best else marts[0]
+        # No reachable mart: return None (callers skip the restock instead of
+        # emitting an arbitrary unreachable target that retries forever).
+        return best[1] if best else None
 
     def candidate_tasks(self, state: GameStateV2, ledger: ProgressLedger) -> List[Task]:
         """All currently sensible tasks in priority order (used with block filtering)."""

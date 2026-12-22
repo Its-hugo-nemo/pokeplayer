@@ -336,6 +336,12 @@ class Commander:
             if res.get("ok") is False and not error:
                 error = "model returned ok=False"
         elif isinstance(res, dict):
+            if res.get("ok") is False and res.get("data") is None:
+                # Error envelope without a 'data' key: do not treat it as the
+                # decision dict (that produced "order '' not in live candidates"
+                # and discarded the real transport error).
+                return Proposal(ok=False, error=str(res.get("error") or "commander call failed"),
+                                context_version=version, model=model)
             data = res
         else:
             data = getattr(res, "data", None)

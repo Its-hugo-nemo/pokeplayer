@@ -1046,7 +1046,7 @@ class ViewerCore:
         for p in pdet:
             mx = int(p.get("max_hp", 1) or 1)
             hp = int(p.get("hp", 0) or 0)
-            pct = int(p.get("hp_pct", 0) or 0) if p.get("hp_pct") is not None else int(100 * hp / mx)
+            pct = int(p.get("hp_pct")) if p.get("hp_pct") is not None else int(100 * hp / max(1, mx))
             species = str(p.get("species") or "?")
             nick = str(p.get("nickname") or "").strip()
             name = f"{nick}({species})" if nick and nick != species else species

@@ -880,7 +880,9 @@ class BattleSkill:
                 prev = st.dialogue
                 _, st2 = ctx.driver.tap_button("A", max_frames=45)
                 ctx.state = st2
-                return (st2.ui_screen != st.ui_screen or st2.dialogue != prev or st2.frame != st.frame), "advanced battle text"
+                # Compare screen/dialogue only: st2.frame always advanced, which made
+                # every dry A look like progress and hid stuck battle text.
+                return (st2.ui_screen != st.ui_screen or st2.dialogue != prev), "advanced battle text"
             bf = ctx.fsm("battle")
             if tool == "battle_move":
                 res = bf.execute_move(int(action["slot"]), target_index=0)
@@ -1783,8 +1785,14 @@ class TrainSkill:
             path, step_dir = _adjacent_encounter_step(
                 start, set(enc_tiles), avoid, prev=self._prev_tile, last_dir=self._last_dir)
             if not path:
+                # Count the stalled tick against the training budget and report
+                # progress=False (it used to return progress=True before the
+                # increment, so the 400-tick no-progress budget never advanced).
+                self._grass_ticks += 1
+                if self._grass_ticks > 400:
+                    return SkillOutcome("failed", "no training progress", "train:budget")
                 return SkillOutcome("running", f"training in encounter surface at {start}",
-                                    f"train:grass:{start[0]}:{start[1]}", progress=True, state=st)
+                                    f"train:grass:{start[0]}:{start[1]}", progress=False, state=st)
             self._prev_tile, self._last_dir = start, step_dir
         self._grass_ticks += 1
         if self._grass_ticks > 400:
@@ -2020,7 +2028,10 @@ class PCSkill:
         return None
 
     def _swap_party_slot(self, st: GameStateV2) -> int:
-        party = [(i + 1, p) for i, p in enumerate(getattr(st, "party", []) or [])
+        # Use the mon's own slot number: renumbering by enumerate index after
+        # dropping eggs shifts every slot behind an egg.
+        party = [(int(getattr(p, "slot", 0) or i + 1), p)
+                 for i, p in enumerate(getattr(st, "party", []) or [])
                  if not getattr(p, "is_egg", False)]
         if not party:
             return 1
@@ -2061,7 +2072,9 @@ class PCSkill:
         for key in keys:
             st = self._read(ctx)
             if st.ui_screen != "PC_STORAGE":
-                return True, st, key
+                # Do not return a key that was never pressed: callers cache it
+                # as the proven NO key (_no_key = DOWN after this early return).
+                return True, st, ""
             self._tap(ctx, "B", 60)
             self._wait(ctx, 22)
             self._tap(ctx, key, 24)
@@ -2233,7 +2246,7 @@ class PCSkill:
         return SkillOutcome("running", "PC: advancing intro dialogue", "pc:intro:?", state=ctx.state)
 
     def _phase_choose(self, ctx: SkillContext, st: GameStateV2) -> SkillOutcome:
-        need_deposit = len(self._party(st)) >= 6 and not self._deposited
+        need_deposit = len(getattr(st, "party", None) or []) >= 6 and not self._deposited
         how = "deposit" if need_deposit else "withdraw"
         # The storage MAIN MENU only appears after the "Storage System opened."
         # msgbox is dismissed; an A that merely finishes text printing leaves us

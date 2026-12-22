@@ -156,11 +156,7 @@ class ProgressLedger:
         encounters = previous.encounters if previous else 0
         shiny_encounters = previous.shiny_encounters if previous else 0
         enemy_shiny = bool(extra.get("enemy_shiny"))
-        if state.in_battle and state.battle is not None and state.battle.battle_type == "WILD":
-            if previous is None or not previous.enemy_shiny:
-                pass
-        # Count a wild encounter once per battle entrance: the runner passes
-        # encounter_started=True via extra when a new battle id appears.
+        # Encounter counting is handled via extra['encounter_started'] below.
         if extra.get("encounter_started"):
             encounters += 1
             if enemy_shiny:

@@ -1594,7 +1594,7 @@ class BattleInputFSM:
     def _steer_2x2(self, cur: int, target: int, reader: Callable[[GameStateV2], int]) -> GameStateV2:
         """Steer any Gen 3 2x2 battle cursor [0=TL, 1=TR, 2=BL, 3=BR] reading live RAM."""
         st = self.driver.decoder.read_state()
-        for _ in range(6):
+        for _ in range(10):
             c = reader(st)
             if c == target:
                 return st

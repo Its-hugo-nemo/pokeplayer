@@ -499,7 +499,10 @@ def _build_action_registry_inner(
 
         # Catching wild Pokemon (ONLY Poke Balls pocket, NEVER Light Ball!)
         can_catch = b.battle_type == "WILD" or (b.battle_type == "DOUBLE_WILD" and len(b.visible_enemies) == 1)
-        is_ghost = any("ghost" in e.species.lower() for e in b.visible_enemies) and not state.bag.has_item("Silph Scope")
+        # Species names are Gastly/Haunter/Gengar: a "ghost" substring never matched.
+        is_ghost = (any(str(getattr(e, "species", "")).strip().lower() in ("gastly", "haunter", "gengar")
+                        for e in b.visible_enemies)
+                    and not state.bag.has_item("Silph Scope"))
         if can_catch and not is_ghost and _has_pc_space(state):
             ball_ids = [it.item_id for it in state.bag.poke_balls if it.qty > 0]
             if ball_ids:

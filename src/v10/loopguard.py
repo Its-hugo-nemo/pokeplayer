@@ -210,7 +210,9 @@ class LoopGuard:
         row = self._failures.get(key)
         if row is None:
             return True
-        if condition_fp and row.condition_fp and row.condition_fp != condition_fp:
+        if condition_fp and row.condition_fp != condition_fp:
+            # A changed blocking condition clears the row (including a previously
+            # empty fingerprint: record_task_failure treats that as changed too).
             same_map = False
             if row.required_state == "route" and row.condition_fp.startswith("map:"):
                 # Route failures are keyed on the map ("map:<name>") while the caller
@@ -234,8 +236,9 @@ class LoopGuard:
         self._failures.pop(str(task_key), None)
 
     def reset_for_new_task(self) -> None:
+        # Only _task_steps resets on a task switch: durable progress, not a task
+        # change, owns the no-progress budget (module contract lines 20-21).
         self._task_steps = 0
-        self._no_progress = 0
 
     # ----- checkpoint support ---------------------------------------------
     def snapshot(self) -> Dict[str, Any]:

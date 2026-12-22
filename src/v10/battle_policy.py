@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..contracts import GameStateV2
 from .ledger import is_shiny
 
-HEAL_ITEM_NAMES = ("Potion", "Super Potion", "Hyper Potion", "Full Restore", "Fresh Water", "Soda Pop", "Lemonade")
+HEAL_ITEM_NAMES = ("Potion", "Super Potion", "Hyper Potion", "Max Potion", "Full Restore",
+                   "Fresh Water", "Soda Pop", "Lemonade")
 
 # Throw a ball only at or below this enemy HP percent.  Above it the policy
 # chips first: a Gen 3 Poke Ball at full HP is a near-guaranteed waste.
@@ -108,7 +109,9 @@ def _heal_item(state: GameStateV2) -> Optional[int]:
         if it.qty <= 0:
             continue
         for name in HEAL_ITEM_NAMES:
-            if name.lower() in it.name.lower():
+            # Exact name match: substring matching collapsed every * Potion to
+            # rank 0 ("Potion" inside "Super/Hyper/Max Potion").
+            if name.lower() == it.name.lower():
                 cands.append((order.get(name, 99), int(it.item_id)))
                 break
     if not cands:

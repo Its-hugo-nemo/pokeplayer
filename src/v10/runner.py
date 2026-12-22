@@ -872,7 +872,12 @@ class EngineV10:
             if state.battle is not None and state.battle.battle_type == "WILD":
                 bf.execute_run()
                 return
-            for slot, (pp, mname) in enumerate(zip(state.party[0].pp if state.party else [], state.party[0].moves if state.party else []), start=1):
+            active = BattleSkill._active_mon(state)
+            if active is None and state.party:
+                active = state.party[0]
+            for slot, (pp, mname) in enumerate(zip(
+                    getattr(active, "pp", []) if active else [],
+                    getattr(active, "moves", []) if active else []), start=1):
                 if int(pp or 0) > 0 and mname != "-":
                     bf.execute_move(slot)
                     return
@@ -1589,11 +1594,10 @@ class EngineV10:
                 pass
         try:
             cands.extend(self.planner.candidate_tasks(state, ledger))
-            # While the HM Cut quest or a reachable cut_tree is offered, do not
-            # inject the standing even-train candidate: the unlock must be picked
-            # first (planner already dropped its own grind candidates).
-            if any(t.kind == "quest" and t.param_dict.get("id") == "hm_cut" for t in cands):
-                cands = [t for t in cands if not (t.kind == "train" and t.param_dict.get("even") == 1)]
+            # The old unconditional strip of the even-train candidate whenever an
+            # hm_cut quest was merely OFFERED removed it before guard/macro
+            # filtering; the unlock-priority filter below now hides grinding only
+            # when an unlock candidate is actually executable.
         except Exception:
             pass
         self._last_raw_candidates = list(cands)

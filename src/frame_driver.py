@@ -165,6 +165,10 @@ class FrameDriver:
         if (after.map_group, after.map_num) != start_map:
             # Settle warp fade-out cleanly
             _, settled = self.wait_for_warp_settlement(start_map[0], start_map[1])
+            if settled.in_battle:
+                # A wild battle starting mid-warp ends the settle wait; report it
+                # as BATTLE_STARTED instead of a successful warp arrival.
+                return WalkResult(False, "BATTLE_STARTED", settled)
             return WalkResult(True, "MAP_CHANGED", settled, steps_completed=1)
         if after.field_locked:
             moved = 1 if (after.x, after.y) == step.target_xy else 0

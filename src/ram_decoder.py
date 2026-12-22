@@ -1019,7 +1019,9 @@ class FairPlayRAMDecoder:
                 if not ((x + dx0) <= ox <= (x + dx1) and (y + dy0) <= oy <= (y + dy1)):
                     continue
                 ofacing = FACING_MAP.get(obj_raw[off + 0x18] & 0x0F, "DOWN")
-                sight_range = obj_raw[off + 0x19] if trainer_type in (1, 3) else 0
+                # +0x19 is the rangeX/rangeY nibble byte; trainer sight range is
+                # trainerRange_berryTreeId at +0x1D (struct ObjectEvent).
+                sight_range = obj_raw[off + 0x1D] if trainer_type in (1, 3) else 0
                 visible_objects.append(
                     VisibleObject(
                         object_id=idx,
