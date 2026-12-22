@@ -31,6 +31,20 @@ class SkillOutcome:
     required_state: str = ""
 
 
+def _nav_progress(out: SkillOutcome) -> SkillOutcome:
+    """Arrival at a navigation target is progress for the owning skill, not task completion.
+
+    Skills delegate the travel leg to NavigateSkill, which reports status "done"
+    (done=True) the moment the target map/tile is reached.  Returning that
+    outcome straight to the runner marks the heal/shop/quest/catch/train/pc task
+    finished without the actual action (68 live tasks ended on "crossed/warped").
+    """
+    if out.status == "done" or out.done:
+        return SkillOutcome("running", out.detail, out.action_key, progress=True,
+                            state=out.state)
+    return out
+
+
 class SkillContext:
     """Per-run dependencies.  Menu FSMs are created lazily on first use."""
 
@@ -960,7 +974,7 @@ class HealSkill:
         if st.map_name != heal_map:
             if self._nav is None or self._nav.target_map != heal_map:
                 self._nav = NavigateSkill(heal_map)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         nurses = ctx.world.heal_npcs.get(heal_map, [])
         if not nurses:
             return SkillOutcome("failed", f"no nurse data for {heal_map}", "heal:nonurse")
@@ -1054,7 +1068,7 @@ class ShopSkill:
             )
 
         if st.map_name != self.map_name:
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         if st.ui_screen != "BUY_MENU" and (st.ui_screen != "OVERWORLD" or st.field_locked):
             return SkillOutcome("running", f"waiting for overworld ({st.ui_screen})", "shop:ui")
         m = ctx.world.map(self.map_name)
@@ -1181,7 +1195,7 @@ class QuestSkill:
         if st.map_name != self.COTTAGE:
             if self._nav is None or self._nav.target_map != self.COTTAGE:
                 self._nav = NavigateSkill(self.COTTAGE)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
 
         avoid = _visible_object_avoid(st, ctx.world)
         bill = None
@@ -1303,7 +1317,7 @@ class QuestSkill:
             if st.map_name != self.HM_CAPTAIN_MAP:
                 if self._nav is None or self._nav.target_map != self.HM_CAPTAIN_MAP:
                     self._nav = NavigateSkill(self.HM_CAPTAIN_MAP)
-                return self._nav.step(ctx)
+                return _nav_progress(self._nav.step(ctx))
             target = self.HM_CAPTAIN
             if abs(int(st.x) - target[0]) + abs(int(st.y) - target[1]) == 1:
                 face = _dir_between((int(st.x), int(st.y)), target)
@@ -1405,7 +1419,7 @@ class CutTreeSkill:
             if (self._nav is None or self._nav.target_map != self.map_name
                     or getattr(self._nav, "target_xy", None) != approach):
                 self._nav = NavigateSkill(self.map_name, target_xy=approach)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         dist = abs(int(st.x) - self.tree[0]) + abs(int(st.y) - self.tree[1])
         if dist == 1:
             face = _dir_between((int(st.x), int(st.y)), self.tree)
@@ -1472,7 +1486,7 @@ class ChallengeSkill:
         if st.map_name != self.map_name:
             if self._nav is None or self._nav.target_map != self.map_name:
                 self._nav = NavigateSkill(self.map_name)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         trainer = ctx.world.major_trainer_by_id(self.trainer_id)
         npc = trainer.get("npc") if trainer else None
         if not npc:
@@ -1520,7 +1534,7 @@ class ExploreSkill:
         assert st is not None
         if st.map_name == self.map_name and st.ui_screen == "OVERWORLD" and not st.in_battle:
             return SkillOutcome("done", f"visited {self.map_name}", "explore:done", progress=True, done=True)
-        return self._nav.step(ctx)
+        return _nav_progress(self._nav.step(ctx))
 
 
 class TrainSkill:
@@ -1748,7 +1762,7 @@ class TrainSkill:
         if st.map_name != tmap:
             if self._nav is None or self._nav.target_map != tmap:
                 self._nav = NavigateSkill(tmap)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         enc_tiles = ctx.world.encounter_tiles(tmap)
         if not enc_tiles:
             return SkillOutcome("failed", f"{tmap} has no encounter tiles", "train:nograss",
@@ -1764,7 +1778,7 @@ class TrainSkill:
                                     reason="no_grass_route", required_state="route")
             if self._nav is None or self._nav.target_map != tmap or self._nav.target_xy != dest:
                 self._nav = NavigateSkill(tmap, dest)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         if not path:
             path, step_dir = _adjacent_encounter_step(
                 start, set(enc_tiles), avoid, prev=self._prev_tile, last_dir=self._last_dir)
@@ -1873,7 +1887,7 @@ class CatchSkill:
         if st.map_name != tmap:
             if self._nav is None or self._nav.target_map != tmap:
                 self._nav = NavigateSkill(tmap)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         enc_tiles = ctx.world.encounter_tiles(tmap)
         if not enc_tiles:
             return SkillOutcome("failed", f"{tmap} has no encounter tiles", "catch:nograss",
@@ -1894,7 +1908,7 @@ class CatchSkill:
                                     reason="no_grass_route", required_state="route")
             if self._nav is None or self._nav.target_map != tmap or self._nav.target_xy != dest:
                 self._nav = NavigateSkill(tmap, dest)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         if not path:
             # Already on an encounter tile (grass or cave floor): step to an adjacent
             # encounter tile so the encounter roll keeps happening (sweep, no ping-pong).
@@ -2080,7 +2094,7 @@ class PCSkill:
         if st.map_name != self._center:
             if self._nav is None or self._nav.target_map != self._center:
                 self._nav = NavigateSkill(self._center)
-            return self._nav.step(ctx)
+            return _nav_progress(self._nav.step(ctx))
         stand = self.PC_STAND
         if st.ui_screen == "OVERWORLD" and not getattr(st, "field_locked", False) and (st.x, st.y) != stand:
             avoid = _visible_object_avoid(st, world)

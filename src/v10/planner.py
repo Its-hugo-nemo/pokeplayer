@@ -155,8 +155,7 @@ class Planner:
 
     def pre_evolution_candidates(self, species_id: int) -> List[int]:
         """Encounterable species in the same evolution family as ``species_id``."""
-        const_to_id = {v: k for k, v in self.world.species_constants.items()}
-        id_to_const = {v: k for k, v in const_to_id.items()}
+        id_to_const = {v: k for k, v in self.world.species_constants.items()}
         # Build reverse evolution edges from the species-constant table.
         rev: Dict[str, List[str]] = {}
         for src, dests in self.world.evolutions.items():

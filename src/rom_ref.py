@@ -182,6 +182,25 @@ class MoveInfo:
         return TYPE_NAMES.get(self.type_id, "Normal")
 
 
+def parse_type_chart(chunk: bytes) -> Dict[Tuple[int, int], float]:
+    """Parse FRLG ``gTypeEffectiveness`` triplets (atk, def, mult*10).
+
+    The table has a TYPE_FORESIGHT (0xFE,0xFE,0) section separator before the
+    Normal->Ghost and Fighting->Ghost immunity rows, and ends with the
+    TYPE_ENDTABLE (0xFF,0xFF,0) triplet.  Stopping at 0xFE dropped both Ghost
+    immunities.
+    """
+    chart: Dict[Tuple[int, int], float] = {}
+    for i in range(0, len(chunk) - 2, 3):
+        atk_t, def_t, mult = chunk[i], chunk[i + 1], chunk[i + 2]
+        if atk_t == 0xFF or def_t == 0xFF:
+            break
+        if atk_t == 0xFE and def_t == 0xFE:
+            continue
+        chart[(atk_t, def_t)] = mult / 10.0
+    return chart
+
+
 @dataclass(frozen=True)
 class ItemInfo:
     item_id: int
@@ -307,11 +326,7 @@ class RomSpeciesRef:
         # 4. Type chart triplets (atk, def, mult*10)
         if type_eff_off > 0 and type_eff_off + 3 <= len(rom):
             chunk = rom[type_eff_off:type_eff_off + 0x180]
-            for i in range(0, len(chunk) - 2, 3):
-                atk_t, def_t, mult = chunk[i], chunk[i + 1], chunk[i + 2]
-                if atk_t in (0xFE, 0xFF):
-                    break
-                self.type_chart[(atk_t, def_t)] = mult / 10.0
+            self.type_chart = parse_type_chart(chunk)
 
         # 5. Map section names (starting at MAPSEC_PALLET_TOWN = 88, 109 entries)
         if map_sec_off > 0:
