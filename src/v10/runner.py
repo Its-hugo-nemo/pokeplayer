@@ -1651,6 +1651,7 @@ class EngineV10:
         # nearest unvisited landmark, heal map).  Otherwise the decider keeps
         # re-picking respawned trees and leaves the map before the opened path
         # is used, so the trees respawn and the loop never ends.
+        self._needed_cuts: List[Task] = []
         if self.memory is not None:
             targets = self._cut_targets(state, ledger)
             unreachable = [m for m in targets
@@ -1666,6 +1667,7 @@ class EngineV10:
                     continue
                 if unreachable and self._cut_opens_target(t, state, unreachable):
                     kept.append(t)
+                    self._needed_cuts.append(t)
                 else:
                     blocked[t.key] = "tree already cut; regrows on reload (opens nothing new now)"
             out = kept
@@ -1936,6 +1938,22 @@ class EngineV10:
         if not cands:
             return {"task": None, "wait": False, "error": ""}
         by_key = {t.key: t for t in cands}
+        needed = [t for t in getattr(self, "_needed_cuts", []) if t.key in by_key]
+        if needed:
+            # Geometric prerequisite the decider cannot infer: the target is
+            # blocked by a respawned tree and cutting this one opens the route.
+            # The model kept choosing explore/catch/pc_swap that failed with
+            # "no static route" while this cut sat in the candidate list.
+            from types import SimpleNamespace
+            pick = needed[0]
+            prop = SimpleNamespace(
+                ok=True, order=pick.key,
+                why=f"route to the current target is blocked; cutting {pick.label} opens it",
+                team="", loss_review="", model="harness", latency_ms=0,
+                memory_patch={})
+            self._commit_commander_decision(prop, pick, held=False, error="",
+                                            state=state, ledger=ledger)
+            return {"task": pick, "wait": False, "error": ""}
         epoch = int(self._decision_seq)
         digest = self._build_commander_digest(state, ledger, cands, blocked, epoch)
         if self._commander_threaded:
