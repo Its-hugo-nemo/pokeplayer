@@ -1665,12 +1665,15 @@ class EngineV10:
                 if str(row.get("outcome") or "") != "ok":
                     kept.append(t)
                     continue
-                if unreachable and self._cut_opens_target(t, state, unreachable):
+                opened = self._cut_opens_target(t, state, unreachable) if unreachable else None
+                if opened is not None:
                     kept.append(t)
-                    self._needed_cuts.append(t)
+                    self._needed_cuts.append((targets.index(opened), t))
                 else:
                     blocked[t.key] = "tree already cut; regrows on reload (opens nothing new now)"
             out = kept
+            self._needed_cuts.sort(key=lambda pair: pair[0])
+            self._needed_cuts = [t for _, t in self._needed_cuts]
         return out, blocked
 
     def _cut_targets(self, state: GameStateV2, ledger: ProgressLedger) -> List[str]:
@@ -1698,24 +1701,24 @@ class EngineV10:
         return [m for m in out if not (m in seen or seen.add(m))]
 
     def _cut_opens_target(self, t: Task, state: GameStateV2,
-                          unreachable: List[str]) -> bool:
-        """True when cutting this tree makes one unreachable target reachable."""
+                          unreachable: List[str]) -> Optional[str]:
+        """Return the first unreachable target this cut makes reachable, else None."""
         mname = str(t.param_dict.get("map") or "")
         xy = (int(t.param_dict.get("x") or 0), int(t.param_dict.get("y") or 0))
         if not mname or mname not in self.world.maps:
-            return False
+            return None
         key = (mname, xy[0], xy[1])
         was = key in self.world.cut_trees
         self.world.mark_cut_tree(mname, xy)
         try:
             for target in unreachable:
                 if self.world.find_region_route(state.map_name or "", (state.x, state.y), target) is not None:
-                    return True
+                    return target
         finally:
             if not was:
                 self.world.cut_trees.discard(key)
                 self.world._apply_cut_tree_caches()
-        return False
+        return None
 
     def _loss_review_needed(self) -> bool:
         for row in list(self.recent_outcomes)[-8:]:
