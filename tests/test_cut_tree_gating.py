@@ -52,3 +52,35 @@ def test_structural_cut_trees_is_static_and_position_independent():
         assert ("Route9", 2, 8) not in WORLD.structural_cut_trees()
     finally:
         WORLD.clear_blocked("CeruleanCity")
+
+
+def test_cleared_cut_trees_do_not_hide_goal_candidates():
+    """A cut tree that already succeeded is respawn maintenance, not an unlock.
+
+    Regression: every executable cut_tree was treated as an exclusive unlock and
+    hid train/challenge/explore/catch, so the bot looped between the same
+    respawned trees for days.
+    """
+    from src.contracts import BagPocketItem
+    from src.v10.memory import ModelMemory
+    from src.v10.runner import EngineV10
+    from tests.v10_fixtures import FakeWorldDriver
+
+    st = make_state(map_name="VermilionCity", x=15, y=6,
+                    party=[make_mon(level=47, moves=["Surf", "Bite", "Cut", "Water Gun"])],
+                    badges=["Boulder", "Cascade"])
+    st.bag.key_items = [BagPocketItem(item_id=265, name="S.S. Ticket", qty=1)]
+    drv = FakeWorldDriver(WORLD, st)
+    mem = ModelMemory()
+    mem.goal_focus = "explore_world"
+    mem.macro = {
+        f"cut_tree(map={m},x={x},y={y})": {"attempts": 5, "outcome": "ok"}
+        for (m, x, y) in WORLD.structural_cut_trees()
+    }
+    eng = EngineV10(bus=None, decoder=drv.decoder, driver=drv, world=WORLD,
+                    commander=None, memory=mem)
+    led = ProgressLedger.from_state(st, WORLD, extra={"dex_owned": set()})
+    cands, _blocked = eng._build_decision_candidates(st, led, "fp")
+    kinds = [t.kind for t in cands]
+    assert "challenge" in kinds or "explore" in kinds or "catch" in kinds, kinds
+    assert kinds and kinds[0] != "cut_tree", kinds

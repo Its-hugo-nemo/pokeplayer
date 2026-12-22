@@ -1624,14 +1624,27 @@ class EngineV10:
                     else:
                         kept.append(t)
                 out = kept
-        # Progression-unlock priority (after guard/cooldown filtering): when an
-        # HM Cut quest or cut_tree is actually executable now, lead with it and
-        # hide grinding so the bot unlocks first.  If every unlock candidate is
-        # blocked/paused, keep the normal candidate list (never idle with no goal).
-        unlock = [t for t in out if t.kind == "cut_tree" or (t.kind == "quest" and t.param_dict.get("id") == "hm_cut")]
+        # Progression-unlock ordering (after guard/cooldown filtering): when an
+        # HM Cut quest or a cut_tree that has not already been cleared is
+        # executable now, list it first.  Do NOT hide the other candidates:
+        # cut trees regrow on every map reload, so a tree whose macro outcome is
+        # already "ok" is traversal maintenance, not an unlock.  Treating any
+        # offered cut_tree as an exclusive unlock hid every goal candidate and
+        # looped the bot between the same respawned trees for days.
+        def _is_unlock(t: Task) -> bool:
+            if t.kind == "quest" and t.param_dict.get("id") == "hm_cut":
+                return True
+            if t.kind != "cut_tree":
+                return False
+            row = None
+            if self.memory is not None:
+                row = self.memory.macro.get(t.key)
+            return str((row or {}).get("outcome") or "") != "ok"
+
+        unlock = [t for t in out if _is_unlock(t)]
         if unlock:
-            maint = [t for t in out if t.kind in ("heal", "restock")]
-            out = unlock + [t for t in maint if t not in unlock]
+            rest = [t for t in out if t not in unlock]
+            out = unlock + rest
         return out, blocked
 
     def _loss_review_needed(self) -> bool:
